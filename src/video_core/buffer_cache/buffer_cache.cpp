@@ -2402,11 +2402,36 @@ void BufferCache::PrefetchStreamSource(VAddr device_addr, u64 size) noexcept {
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
                                                         u64 writer_shader,
-                                                        std::optional<WrittenRange> written) {
+                                                        std::optional<WrittenRange> written,
+                                                        ObtainPath* audit_path) {
     const auto& tuning_now = Common::Perf::GetTuning();
     const bool time_obtain = tuning_now.perf_log.load(std::memory_order_relaxed);
     bool gpu_data = false;
-    if (!is_written && size <= STREAM_THRESHOLD) {
+    const bool small_read = !is_written && size != 0 && size <= STREAM_THRESHOLD;
+    StreamCopy* reuse = nullptr;
+    u64 epoch = 0;
+    u64 host_write_gen = 0;
+    std::array<u64, 2> gpu_versions{};
+    bool have_gpu_versions = false;
+    if (small_read && tuning_now.stream_dedup.load(std::memory_order_relaxed)) {
+        // Sample the GPU generation before any copy. A write during the copy advances it, so the
+        // stored copy is not reused.
+        epoch = CurrentUploadEpoch();
+        host_write_gen = CurrentHostWriteGen();
+        const u64 key = device_addr ^ (static_cast<u64>(size) << 40);
+        reuse = &stream_copies[(key * 0x9E3779B97F4A7C15ULL) >> (64 - 12)];
+        have_gpu_versions = memory_tracker->GetGpuVersions(device_addr, size, gpu_versions);
+        if (have_gpu_versions && reuse->gpu_versions_valid && reuse->address == device_addr &&
+            reuse->size == size && reuse->queue == active->index &&
+            reuse->tick == Sched().CurrentTick() && reuse->epoch == epoch &&
+            reuse->host_write_gen == host_write_gen && reuse->gpu_versions == gpu_versions) {
+            Common::Perf::Add(Common::Perf::StreamReuses);
+            Common::Perf::Add(Common::Perf::StreamReuseBytes, size);
+            if (audit_path) *audit_path = ObtainPath::StreamReuse;
+            return {&Stream(), reuse->offset};
+        }
+    }
+    if (small_read) {
         const u64 gpu_start = time_obtain ? Common::Perf::NowNs() : 0;
         gpu_data = HasGpuData(device_addr, size);
         if (time_obtain) {
@@ -2414,12 +2439,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
     }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !gpu_data) {
+    if (small_read && !gpu_data) {
         const auto& tuning = Common::Perf::GetTuning();
         const u32 stable_frames = tuning.stream_static_frames.load(std::memory_order_relaxed);
-        StreamCopy* reuse = nullptr;
-        u64 epoch = 0;
-        u64 host_write_gen = 0;
         if (tuning.stream_dedup.load(std::memory_order_relaxed)) {
             // A copy of this range made in this command buffer and epoch is reused first: the
             // cheapest answer (checking the GPU copy below reads the page tracking tables).
@@ -2433,6 +2455,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 reuse->epoch == epoch && reuse->host_write_gen == host_write_gen) {
                 Common::Perf::Add(Common::Perf::StreamReuses);
                 Common::Perf::Add(Common::Perf::StreamReuseBytes, size);
+                if (audit_path) *audit_path = ObtainPath::StreamReuse;
                 return {&Stream(), reuse->offset};
             }
         }
@@ -2457,6 +2480,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                     Common::Perf::Add(Common::Perf::StreamArenaBinds);
                     EnsureResident(arena, first_block, last_block);
                     NoteQueueAccess(device_addr, size, false);
+                    if (audit_path) *audit_path = ObtainPath::CleanArena;
                     return {arena, arena_offset};
                 }
                 Common::Perf::Add(Common::Perf::StreamBarrierAvoided);
@@ -2468,6 +2492,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             // Statistics only (one binding in 16): copies stream_static would avoid.
             Common::Perf::Add(Common::Perf::StreamCleanCopies, 16);
         }
+        std::array<u64, 2> stored_gpu_versions{};
+        const bool stored_gpu_ok =
+            reuse != nullptr && memory_tracker->GetGpuVersions(device_addr, size, stored_gpu_versions);
         StreamBuffer& stream = Stream();
         const auto [data, offset] = stream.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
@@ -2476,6 +2503,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         Common::Perf::Add(Common::Perf::StreamCopyBytes, size);
         if (reuse) {
             // The copy stays valid until the command buffer it was committed in completes.
+            // GPU versions were sampled before the copy: a GPU write during it will not match.
             *reuse = StreamCopy{
                 .address = device_addr,
                 .tick = Sched().CurrentTick(),
@@ -2484,8 +2512,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
                 .offset = offset,
                 .size = size,
                 .queue = active->index,
+                .gpu_versions_valid = stored_gpu_ok,
+                .gpu_versions = stored_gpu_versions,
             };
         }
+        if (audit_path) *audit_path = ObtainPath::StreamCopy;
         return {&stream, offset};
     }
     if (const u32 probe = Common::Perf::GetTuning().probe_host_import.load(
@@ -2514,6 +2545,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             memo->versions == versions) {
             Common::Perf::Add(Common::Perf::SyncMemoHits);
             NoteQueueAccess(device_addr, size, false);
+            if (audit_path) *audit_path = ObtainPath::SyncMemo;
             return {memo->arena, memo->arena->Offset(device_addr)};
         }
     }
@@ -2530,6 +2562,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const VAddr write_addr = use_footprint ? written->address : device_addr;
     const u32 write_size = use_footprint ? written->size : size;
     if (use_footprint) {
+        if (audit_path) *audit_path = ObtainPath::WriterFootprint;
         // Identical page coverage needs one upload/protection pass. The byte-level
         // write range below still drives dependency tracking and invalidation.
         const bool same_pages =
@@ -2552,10 +2585,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         bool synced_from_image = false;
         if (is_written && tuning.written_sync_fastpath.load(std::memory_order_relaxed) &&
             memory_tracker->AreWrittenPagesCurrent(device_addr, size)) {
+            if (audit_path) *audit_path = ObtainPath::CurrentWriter;
             Common::Perf::GetFeedbackActivity().written_sync_skips.fetch_add(1, std::memory_order_relaxed);
         } else {
             const u64 sync_start = time_obtain ? Common::Perf::NowNs() : 0;
             synced_from_image = SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
+            if (audit_path) *audit_path = ObtainPath::ArenaSync;
             if (time_obtain) {
                 Common::Perf::Add(Common::Perf::ObtainSyncNs, Common::Perf::NowNs() - sync_start);
             }

@@ -6,7 +6,21 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from analyze_draw_prep import (decode_sample, summarize, KINDS, KINDS_V2,
-                               decode_sample_v2, summarize_v2, sampling_target)
+                               decode_sample_v2, summarize_v2, sampling_target, verify_draw_path)
+
+
+class DrawPathChecks(unittest.TestCase):
+    def test_baseline_and_pool_require_their_own_receipts(self):
+        baseline = dict(compute_barrier_scope=False, feedback_arena_pool_group_records=0,
+                        feedback_arena_pool_moves=[0, 0])
+        pool = dict(feedback_arena_pool_group_records=2048, feedback_arena_pool_stride=256,
+                    feedback_arena_pool_capacity=2048, feedback_arena_pool_overflows=[0, 0],
+                    feedback_arena_pool_moves=[1, 2])
+        for point, other, use_pool in ((baseline, pool, False), (pool, baseline, True)):
+            cycle = dict(before=point, after=point, variant='baseline' if not use_pool else 'pool')
+            verify_draw_path(cycle, use_pool)
+            with self.assertRaises(ValueError):
+                verify_draw_path(dict(cycle, after=other), use_pool)
 
 
 class DrawPrepChecks(unittest.TestCase):
@@ -88,6 +102,13 @@ class SinglePhaseChecks(unittest.TestCase):
             decode_sample_v2(self.events(0)[:-1])
         with self.assertRaises(ValueError):
             summarize_v2([sample], 10)
+
+    def test_single_large_phase_sample_is_visible_in_estimate(self):
+        rows = [decode_sample_v2(self.events(i)) for i in range(18)]
+        resources = [row for row in rows if row['target'] == 3]
+        resources[0]['measured_ns'] = 90
+        result = summarize_v2(rows, 10)
+        self.assertEqual(result['largest_phase_sample']['resources'], dict(max_us=.09, share=.9))
 
     def test_invalid_schedule_bounds_control_and_unsigned_fields(self):
         base = self.events(0)

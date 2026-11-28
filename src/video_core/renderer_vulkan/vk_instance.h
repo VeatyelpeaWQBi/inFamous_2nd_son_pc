@@ -251,6 +251,9 @@ public:
     bool IsOcclusionQueryPreciseSupported() const {
         return features.occlusionQueryPrecise;
     }
+    bool IsPipelineStatisticsSupported() const {
+        return features.pipelineStatisticsQuery;
+    }
 
     /// Returns true if queries can be reset from the host
     bool IsHostQueryResetSupported() const {

@@ -29,6 +29,15 @@ static Interpolation GetInterpolation(IR::Attribute attribute) {
     }
 }
 
+static bool UseHardwareInterpolation(const Info& info, const Profile& profile) {
+    if (!profile.needs_manual_interpolation) {
+        return true;
+    }
+    // Standard barycentric interpolation. Per-draw GPU time is dominated by the
+    // manual per-vertex path on this particle shader.
+    return info.hw_stage == HwStage::Fragment && info.pgm_hash == 0x24dad4be;
+}
+
 static constexpr std::array DefaultValTable = {
     std::array{0.0f, 0.0f, 0.0f, 0.0f},
     std::array{0.0f, 0.0f, 0.0f, 1.0f},
@@ -53,7 +62,7 @@ void Translator::EmitVectorInterpolation(const GcnInst& inst) {
 // VINTRP
 
 void Translator::V_INTERP_P1_F32(const GcnInst& inst) {
-    if (!profile.needs_manual_interpolation) {
+    if (UseHardwareInterpolation(info, profile)) {
         return;
     }
     const u32 attr_index = inst.control.vintrp.attr;
@@ -81,7 +90,7 @@ void Translator::V_INTERP_P2_F32(const GcnInst& inst) {
         return;
     }
     ASSERT(!attr.is_flat);
-    if (!profile.needs_manual_interpolation) {
+    if (UseHardwareInterpolation(info, profile)) {
         interp = GetInterpolation(vgpr_to_interp[inst.src[0].code]);
         SetDst(inst.dst[0], ir.GetAttribute(attrib, inst.control.vintrp.chan));
         return;

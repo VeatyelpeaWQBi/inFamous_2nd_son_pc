@@ -129,9 +129,8 @@ public:
     /// recently among those there, or the one of the given size when width is not 0).
     bool DumpImageToFile(VAddr address, std::string_view prefix, u32 width = 0, u32 height = 0);
 
-    /// Generation of the cache: grows whenever an image is registered, unregistered or replaced
-    /// (rebind needed), so that a binding found for a descriptor can be reused while the cache
-    /// does not change (Rasterizer texture binding memo). Lock free.
+    /// Generation of the cache. Binding memos also track each image. Registering or
+    /// unregistering an image invalidates the memos of images that overlap it, not every binding.
     [[nodiscard]] u64 Generation() const noexcept {
         return generation.load(std::memory_order_acquire);
     }

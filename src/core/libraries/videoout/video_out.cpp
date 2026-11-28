@@ -353,6 +353,7 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
     Common::PathTrace::EmitFlipRegistration(trace_id, buf_id, static_cast<u64>(flip_arg));
     Platform::IrqC::Instance()->RegisterOnce(
         Platform::InterruptId::GfxFlip, [=](Platform::InterruptId irq) {
+            Common::PathTrace::Emit(Common::PathTrace::Kind::FlipIrqCallback, trace_id);
             ASSERT_MSG(irq == Platform::InterruptId::GfxFlip, "An unexpected IRQ occured");
             ASSERT_MSG(port->buffer_labels[buf_id] == 1, "Out of order flip IRQ");
             const auto result = driver->SubmitFlip(port, buf_id, flip_arg, true, trace_id);

@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <functional>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <variant>
@@ -195,7 +197,10 @@ public:
     bool LoadPipelineStage(Serialization::Archive& ar, size_t stage,
                            u64* permutation_hash = nullptr);
 
-    const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {});
+    enum class GraphicsLookup : u32 { Unresolved, DirectReuse, KeyMemo, MapHit, Created };
+    const GraphicsPipeline* GetGraphicsPipeline(
+        std::optional<DrawIndirectParams> indirect_params = std::nullopt, bool audit_reuse = false,
+        GraphicsLookup* lookup = nullptr);
 
     const ComputePipeline* GetComputePipeline(CommandBufferSharps* sharps = nullptr);
     u64 ResourceRefreshSerial() const {
@@ -334,12 +339,21 @@ private:
     GraphicsPipeline* last_graphics_pipeline{};
     /// pipeline_flat_reuse: last direct VS+PS draw whose key inputs matched.
     u64 reuse_regs_hash{};
+    /// GraphicsKeyInputGen of cached_key_hash. ~0 until the first hash.
+    u64 cached_key_gen{~u64{0}};
+    u64 cached_key_hash{};
     u64 reuse_spec_hash{};
     u64 reuse_ps_addr{};
     u64 reuse_vs_addr{};
+    Program* reuse_ps_program{};
+    Program* reuse_vs_program{};
+    size_t reuse_vs_permutation{};
     bool reuse_valid{};
+    template <bool Audit>
     const GraphicsPipeline* TryReuseGraphicsPipeline();
-    void RememberGraphicsReuse(const GraphicsPipeline* pipeline);
+    void RememberGraphicsReuse(const GraphicsPipeline& pipeline);
+    /// HashGraphicsKeyInputs, reused while GraphicsKeyInputGen is unchanged.
+    u64 GraphicsKeyRegsHash();
     std::unordered_set<u64> xray_dumped; ///< Shaders whose code the frame x-ray wrote.
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     /// The stages of the current draw taken from the scout (TakeScoutedStage), by stage.

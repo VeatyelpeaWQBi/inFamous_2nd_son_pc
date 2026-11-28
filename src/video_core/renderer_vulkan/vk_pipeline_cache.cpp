@@ -22,6 +22,7 @@
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
+#include "common/path_trace.h"
 #include "common/perf_stats.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
@@ -289,19 +290,23 @@ void PipelineCache::FillColorBuffers(
     }
 }
 
+static Shader::RuntimeInfo::Properties GraphicsProgramProperties(
+    const AmdGpu::ShaderProgram& program) {
+    return {
+        .fp_denorm_mode32 = program.settings.fp_denorm_mode32,
+        .fp_denorm_mode16_64 = program.settings.fp_denorm_mode64,
+        .fp_round_mode32 = program.settings.fp_round_mode32,
+        .fp_round_mode16_64 = program.settings.fp_round_mode64,
+        .num_user_data = program.settings.num_user_regs,
+        .num_input_vgprs = program.settings.vgpr_comp_cnt,
+        .num_allocated_vgprs = program.NumVgprs(),
+    };
+}
+
 bool PipelineCache::BuildRuntimeInfoFrom(
     Shader::RuntimeInfo& info, const AmdGpu::Regs& regs, HwStage stage, SwStage l_stage,
     const std::array<Shader::PsColorBuffer, Shader::MaxColorBuffers>& color_buffers,
     const DrawIndirectParams& indirect_params) const {
-    const auto BuildCommon = [&](const auto& program) {
-        info.props.num_user_data = program.settings.num_user_regs;
-        info.props.num_input_vgprs = program.settings.vgpr_comp_cnt;
-        info.props.num_allocated_vgprs = program.NumVgprs();
-        info.props.fp_denorm_mode32 = program.settings.fp_denorm_mode32;
-        info.props.fp_denorm_mode16_64 = program.settings.fp_denorm_mode64;
-        info.props.fp_round_mode32 = program.settings.fp_round_mode32;
-        info.props.fp_round_mode16_64 = program.settings.fp_round_mode64;
-    };
     info.Initialize(stage, l_stage);
     switch (stage) {
     case HwStage::Local:
@@ -309,11 +314,11 @@ bool PipelineCache::BuildRuntimeInfoFrom(
         // Read constants from memory through the hull shader: BuildRuntimeInfo.
         return false;
     case HwStage::Export:
-        BuildCommon(regs.es_program);
+        info.props = GraphicsProgramProperties(regs.es_program);
         info.hw.es.vertex_data_size = regs.vgt_esgs_ring_itemsize;
         break;
     case HwStage::Geometry: {
-        BuildCommon(regs.gs_program);
+        info.props = GraphicsProgramProperties(regs.gs_program);
         info.hw.gs.num_outputs = MapOutputs(info.hw.gs.outputs, regs.vs_output_control);
         info.hw.gs.output_vertices = regs.vgt_gs_max_vert_out;
         info.hw.gs.num_invocations =
@@ -349,7 +354,7 @@ bool PipelineCache::BuildRuntimeInfoFrom(
         break;
     }
     case HwStage::Vertex: {
-        BuildCommon(regs.vs_program);
+        info.props = GraphicsProgramProperties(regs.vs_program);
         info.hw.vs.user_clip_plane_mask = regs.clipper_control.user_clip_plane_enable;
         info.hw.vs.num_outputs = MapOutputs(info.hw.vs.outputs, regs.vs_output_control);
         info.hw.vs.emulate_depth_negative_one_to_one =
@@ -359,7 +364,7 @@ bool PipelineCache::BuildRuntimeInfoFrom(
         break;
     }
     case HwStage::Fragment: {
-        BuildCommon(regs.ps_program);
+        info.props = GraphicsProgramProperties(regs.ps_program);
         info.hw.fs.en_flags = regs.ps_input_ena;
         info.hw.fs.addr_flags = regs.ps_input_addr;
         info.hw.fs.num_inputs = regs.num_interp;
@@ -815,13 +820,24 @@ void PipelineCache::CompileAsync(Pipeline* pipeline) {
     }
 }
 
-const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
-    draw_indirect_params = params;
-    if (const auto* reused = TryReuseGraphicsPipeline()) {
-        return reused;
+const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(
+    std::optional<DrawIndirectParams> indirect_params, bool audit_reuse, GraphicsLookup* lookup) {
+    if (lookup) *lookup = GraphicsLookup::Unresolved;
+    draw_indirect_params = indirect_params.value_or(DrawIndirectParams{});
+    taken_scout_mask = 0;
+    const bool allow_reuse =
+        !indirect_params && instance.IsVertexInputDynamicState() &&
+        Common::Perf::GetTuning().pipeline_flat_reuse.load(std::memory_order_relaxed) &&
+        !Common::Perf::FrameDumpActive().load(std::memory_order_relaxed);
+    if (allow_reuse) {
+        if (const auto* reused = audit_reuse ? TryReuseGraphicsPipeline<true>()
+                                            : TryReuseGraphicsPipeline<false>()) {
+            if (lookup) *lookup = GraphicsLookup::DirectReuse;
+            return reused;
+        }
     }
+    reuse_valid = false;
     if (!RefreshGraphicsKey()) {
-        RememberGraphicsReuse(nullptr);
         return nullptr;
     }
     // Pipeline key memo: draws in a row mostly use the same pipeline, found again without
@@ -830,10 +846,14 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         Common::Perf::GetTuning().pipeline_key_memo.load(std::memory_order_relaxed);
     if (key_memo && last_graphics_pipeline != nullptr && last_graphics_key == graphics_key) {
         Common::Perf::Add(Common::Perf::PipelineKeyMemoHits);
-        RememberGraphicsReuse(last_graphics_pipeline);
+        if (lookup) *lookup = GraphicsLookup::KeyMemo;
+        if (allow_reuse) {
+            RememberGraphicsReuse(*last_graphics_pipeline);
+        }
         return last_graphics_pipeline;
     }
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
+    if (lookup) *lookup = is_new ? GraphicsLookup::Created : GraphicsLookup::MapHit;
     if (!is_new) {
         last_graphics_key = graphics_key;
         last_graphics_pipeline = it->second.get();
@@ -871,10 +891,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             pipeline->Compile();
         }
         Common::Perf::Add(Common::Perf::PipelineStallNs, Common::Perf::NowNs() - start_ns);
-        RememberGraphicsReuse(pipeline);
-        return pipeline;
     }
-    RememberGraphicsReuse(it->second.get());
+    if (allow_reuse) {
+        RememberGraphicsReuse(*it->second);
+    }
     return it->second.get();
 }
 
@@ -1256,7 +1276,6 @@ bool PipelineCache::RefreshGraphicsStages() {
 
     infos.fill(nullptr);
     modules.fill(nullptr);
-    taken_scout_mask = 0;
 
     bind_stage(HwStage::Fragment, SwStage::Fragment);
 
@@ -1429,6 +1448,11 @@ bool EqualSelectionInputs(const std::byte* lhs, const std::byte* rhs, size_t siz
 }
 #endif
 
+constexpr u64 FetchKeyDwords(uintptr_t address) {
+    const u64 room = (0x1000 - (address & 0xFFF)) / sizeof(u32);
+    return std::min<u64>(room, 48);
+}
+
 /// Permutation memo key: the fields of the resource descriptors the specialization reads
 /// (Shader::StageSpecialization), the fetch shader code, the runtime info and the start
 /// bindings. Addresses and sizes are left out, so that a shader bound with other buffers and
@@ -1445,8 +1469,7 @@ void SpecializationInputs(const InfoT& info, const Shader::Backend::Bindings& bi
         // the permutation found, see VertexAttributesMatch): its code, up to the end of its page.
         std::memcpy(&code, &info.user_data[info.fetch_shader_sgpr_base], sizeof(code));
         address = reinterpret_cast<uintptr_t>(code);
-        const u64 room = (0x1000 - (address & 0xFFF)) / sizeof(u32);
-        code_words = std::min<u64>(room, 48);
+        code_words = FetchKeyDwords(address);
     }
     // Each descriptor contributes a fixed number of words. Allocate the complete key before
     // filling it so resource-heavy stages do not grow the vector one field at a time.
@@ -1566,70 +1589,103 @@ u64 HashGraphicsKeyInputs(const AmdGpu::Regs& regs) {
 
 } // namespace
 
+u64 PipelineCache::GraphicsKeyRegsHash() {
+    const u64 gen = liverpool->GraphicsKeyInputGen();
+    if (gen == cached_key_gen) {
+        return cached_key_hash;
+    }
+    cached_key_hash = HashGraphicsKeyInputs(liverpool->regs);
+    cached_key_gen = gen;
+    return cached_key_hash;
+}
+
+template <bool Audit>
 const GraphicsPipeline* PipelineCache::TryReuseGraphicsPipeline() {
-    if (!Common::Perf::GetTuning().pipeline_flat_reuse.load(std::memory_order_relaxed) ||
-        !reuse_valid || last_graphics_pipeline == nullptr ||
-        draw_indirect_params.vertex_sgpr_offset != 0 ||
-        draw_indirect_params.instance_sgpr_offset != 0 ||
-        !instance.IsVertexInputDynamicState()) {
+    if (!reuse_valid || last_graphics_pipeline == nullptr) {
         return nullptr;
     }
     const auto& regs = liverpool->regs;
+    const auto& vs_runtime = runtime_infos[u32(SwStage::Vertex)];
+    const auto& ps_runtime = runtime_infos[u32(SwStage::Fragment)];
     if (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::VgtStages::Vs ||
         regs.ps_program.address != reuse_ps_addr || regs.vs_program.address != reuse_vs_addr ||
-        HashGraphicsKeyInputs(regs) != reuse_regs_hash) {
+        GraphicsProgramProperties(regs.ps_program) != ps_runtime.props ||
+        GraphicsProgramProperties(regs.vs_program) != vs_runtime.props ||
+        GraphicsKeyRegsHash() != reuse_regs_hash) {
         return nullptr;
     }
-    auto refresh = [this](const auto& program) -> Shader::Info* {
-        const auto params = GetStageParams(program);
-        const auto it = program_cache.find(params.hash);
-        if (it == program_cache.end()) {
-            return nullptr;
+    auto refresh = [this](const auto& program_regs, Program& program) {
+        const auto params = GetStageParams(program_regs);
+        if (params.hash != program.info.pgm_hash) {
+            return false;
         }
-        Shader::Info& info = it.value()->info;
+        Shader::Info& info = program.info;
         info.user_data = params.user_data;
         info.pgm_base = params.Base();
         info.RefreshFlatBuf();
-        return &info;
+        return true;
     };
-    Shader::Info* ps = refresh(regs.ps_program);
-    Shader::Info* vs = refresh(regs.vs_program);
-    if (ps == nullptr || vs == nullptr) {
-        reuse_valid = false;
+    auto* ps = reuse_ps_program;
+    auto* vs = reuse_vs_program;
+    u64 begin{}, refreshed{}, keyed{};
+    if constexpr (Audit) begin = Common::Perf::NowNs();
+    if (!refresh(regs.ps_program, *ps) || !refresh(regs.vs_program, *vs)) {
         return nullptr;
     }
+    if constexpr (Audit) refreshed = Common::Perf::NowNs();
     Shader::Backend::Bindings binding{};
     boost::container::small_vector<u32, 160> words;
-    SpecializationInputs(*ps, binding, words);
-    ps->AddBindings(binding);
-    SpecializationInputs(*vs, binding, words);
+    SpecializationInputs(ps->info, binding, words);
+    ps->info.AddBindings(binding);
+    SpecializationInputs(vs->info, binding, words);
     const u64 spec = XXH3_64bits(words.data(), words.size() * sizeof(u32));
-    if (spec != reuse_spec_hash) {
+    if constexpr (Audit) keyed = Common::Perf::NowNs();
+    if (spec != reuse_spec_hash ||
+        !VertexAttributesMatch(vs->info, vs_runtime, vs->modules[reuse_vs_permutation].spec)) {
         Common::Perf::Add(Common::Perf::PipelineReuseMisses);
-        reuse_valid = false;
         return nullptr;
+    }
+    if constexpr (Audit) {
+        using namespace Common::PathTrace;
+        const u64 end = Common::Perf::NowNs();
+        Emit(Kind::DrawPrepReuseHit, NextId(), begin, refreshed, keyed, end);
     }
     Common::Perf::Add(Common::Perf::PipelineReuseHits);
     return last_graphics_pipeline;
 }
 
-void PipelineCache::RememberGraphicsReuse(const GraphicsPipeline* pipeline) {
-    reuse_valid = false;
-    if (pipeline == nullptr ||
-        !Common::Perf::GetTuning().pipeline_flat_reuse.load(std::memory_order_relaxed) ||
-        draw_indirect_params.vertex_sgpr_offset != 0 ||
-        draw_indirect_params.instance_sgpr_offset != 0 ||
-        !instance.IsVertexInputDynamicState()) {
-        return;
-    }
+void PipelineCache::RememberGraphicsReuse(const GraphicsPipeline& pipeline) {
     const auto& regs = liverpool->regs;
     if (regs.stage_enable.raw != AmdGpu::ShaderStageEnable::VgtStages::Vs) {
         return;
     }
-    const Shader::Info* ps = infos[static_cast<u32>(Shader::SwStage::Fragment)];
-    const Shader::Info* vs = infos[static_cast<u32>(Shader::SwStage::Vertex)];
-    if (ps == nullptr || vs == nullptr) {
+    const u32 vs_stage = u32(SwStage::Vertex);
+    const Shader::Info* ps = infos[u32(SwStage::Fragment)];
+    const Shader::Info* vs = infos[vs_stage];
+    const auto stages = pipeline.GetStages();
+    if (ps == nullptr || vs == nullptr || ps != stages[u32(SwStage::Fragment)] ||
+        vs != stages[vs_stage]) {
         return;
+    }
+    const auto program = program_cache.find(vs->pgm_hash);
+    const auto fragment = program_cache.find(ps->pgm_hash);
+    if (program == program_cache.end() || &program.value()->info != vs ||
+        fragment == program_cache.end() || &fragment.value()->info != ps) {
+        return;
+    }
+    const auto& permutations = program.value()->modules;
+    const auto permutation =
+        std::ranges::find(permutations, modules[vs_stage], &Program::Module::module);
+    if (permutation == permutations.end()) {
+        return;
+    }
+    if (vs->has_fetch_shader) {
+        // The bounded specialization key must cover the fetch shader through its return.
+        const auto* code = Shader::Gcn::GetFetchShaderCode(*vs, vs->fetch_shader_sgpr_base);
+        const u32 size = permutation->spec.fetch_shader_data.size;
+        if (size == 0 || size > FetchKeyDwords(reinterpret_cast<uintptr_t>(code)) * sizeof(u32)) {
+            return;
+        }
     }
     Shader::Backend::Bindings binding{};
     boost::container::small_vector<u32, 160> words;
@@ -1637,9 +1693,13 @@ void PipelineCache::RememberGraphicsReuse(const GraphicsPipeline* pipeline) {
     ps->AddBindings(binding);
     SpecializationInputs(*vs, binding, words);
     reuse_spec_hash = XXH3_64bits(words.data(), words.size() * sizeof(u32));
-    reuse_regs_hash = HashGraphicsKeyInputs(regs);
+    reuse_regs_hash = GraphicsKeyRegsHash();
     reuse_ps_addr = regs.ps_program.address;
     reuse_vs_addr = regs.vs_program.address;
+    // The map owns each Program separately; inserting more programs preserves these addresses.
+    reuse_ps_program = fragment.value().get();
+    reuse_vs_program = program.value().get();
+    reuse_vs_permutation = std::distance(permutations.begin(), permutation);
     reuse_valid = true;
 }
 

@@ -80,6 +80,7 @@ bool IsCaptureSession(const std::filesystem::path& session) {
            timing == "baseline" || timing == "critical" || timing == "lighting";
 }
 Clock::time_point next_poll{}, release_time{};
+Clock::time_point draw_profile_start{}, draw_profile_end{};
 Clock::time_point button_watchdog{};
 u64 button_release_frame{};
 u64 last_sequence{};
@@ -503,6 +504,16 @@ void Poll(Input::GameController& controller) {
         controller.Button(held_button, false);
         held_button = Libraries::Pad::OrbisPadButtonDataOffset::None;
     }
+    if (draw_profile_end != Clock::time_point{}) {
+        auto& mode = Common::Perf::GetTuning().gpu_profile;
+        if (now >= draw_profile_end) {
+            mode.store(1, std::memory_order_relaxed);
+            draw_profile_start = draw_profile_end = {};
+        } else if (draw_profile_start != Clock::time_point{} && now >= draw_profile_start) {
+            mode.store(3, std::memory_order_relaxed);
+            draw_profile_start = {};
+        }
+    }
     if (now < next_poll ||
         held_button != Libraries::Pad::OrbisPadButtonDataOffset::None) return;
     next_poll = now + std::chrono::milliseconds{100};
@@ -546,12 +557,21 @@ void Poll(Input::GameController& controller) {
             const int duration = command.value("duration_ms", 200);
             if (duration < 50 || duration > 2000) throw std::runtime_error("Invalid pulse duration");
             const int minimum_frames = command.value("minimum_frames", 0);
+            const int draw_delay = command.value("draw_profile_delay_ms", 0);
+            if (draw_delay && (draw_delay < 500 || draw_delay > 4500 ||
+                               Common::Perf::GetTuning().gpu_profile.load() != 1))
+                throw std::runtime_error("Invalid graphics profiling window");
             if (minimum_frames < 0 || minimum_frames > 120)
                 throw std::runtime_error("Invalid pulse frame count");
             if (held_button != Libraries::Pad::OrbisPadButtonDataOffset::None)
                 controller.Button(held_button, false);
             held_button = button;
             controller.Button(button, true);
+            if (draw_delay) {
+                const auto pressed = Clock::now();
+                draw_profile_start = pressed + std::chrono::milliseconds{draw_delay};
+                draw_profile_end = draw_profile_start + std::chrono::milliseconds{600};
+            }
             release_time = now + std::chrono::milliseconds{duration};
             button_release_frame = completed_flips.load(std::memory_order_relaxed) + minimum_frames;
             // A frozen guest must not leave a synthetic button held indefinitely.
@@ -625,6 +645,7 @@ void Poll(Input::GameController& controller) {
             nlohmann::json status{
                 {"frame_count", completed_flips.load(std::memory_order_relaxed)},
                 {"schema", 2},
+                {"button_draw_profile_window_version", 1},
                 {"access_union_enabled", access_ranges.enabled},
                 {"access_union_used", access_ranges.used},
                 {"readback_copy_stage_enabled", readback_copy.enabled},

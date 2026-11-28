@@ -128,6 +128,15 @@ public:
         return context_reg_changes;
     }
 
+    /// Bumps when a register field that the graphics pipeline key hashes actually changes.
+    /// Shader user data is not one of those fields. Command processor thread.
+    u64 GraphicsKeyInputGen() const noexcept {
+        return graphics_key_input_gen;
+    }
+
+    /// A register write. Compared only when the range covers a hashed pipeline-key field.
+    void NoteGraphicsKeyWrite(u32 reg_addr, const void* payload, size_t bytes) noexcept;
+
     template <bool wait_done = false>
     void SendCommand(auto&& func) {
         if constexpr (wait_done) {
@@ -223,7 +232,8 @@ private:
 
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);
-    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb, u64 scout_seq = 0);
+    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb, u64 scout_seq = 0,
+                         u64 queued_ns = 0, u64 root_start_ns = 0);
     void BeginScoutDraw(const void* packet);
     void EndScoutDraw();
     Task ProcessCeUpdate(std::span<const u32> ccb);
@@ -323,12 +333,21 @@ private:
     /// the command processor: draws with the count of the draw before have the same render
     /// state. Only accessed by that thread.
     u64 context_reg_changes{};
+    /// See GraphicsKeyInputGen. Only the command processor thread.
+    u64 graphics_key_input_gen{};
     /// Time the command processor thread slept inside packets (flip label waits).
     u64 blocked_ns{};
     bool trace_asc_work{};
     u64 trace_asc_dispatch_ns{};
     u64 trace_asc_release_ns{};
     u64 trace_asc_dispatch_count{};
+    /// Set only around one graphics resume. Draw and in-slice wait timers add to the
+    /// counters below; packet time outside those scopes stays in the slice remainder.
+    bool trace_gfx_slice{};
+    u64 trace_gfx_draw_ns{};
+    u64 trace_gfx_wait_ns{};
+    u64 trace_gfx_draws{};
+    u64 trace_gfx_waits{};
     struct CpLabel {
         VAddr address{};
         u32 value{};

@@ -7,6 +7,8 @@
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/logging/log.h"
+#include "common/path_trace.h"
+#include "common/perf_stats.h"
 #include "common/singleton.h"
 #include "core/file_sys/fs.h"
 #include "core/libraries/kernel/equeue.h"
@@ -480,7 +482,15 @@ int PS4_SYSV_ABI sceKernelWaitEqueue(OrbisKernelEqueue eq, OrbisKernelEvent* ev,
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
 
+    const u64 wait_start = Common::PathTrace::FlipCallerWaitStart();
     *out = equeue->WaitForEvents(ev, num, timo);
+    if (wait_start) {
+        const u64 end = Common::Perf::NowNs();
+        if (end - wait_start >= 100'000) {
+            using namespace Common::PathTrace;
+            Emit(Kind::FlipEqueueWait, NextId(), wait_start, end, eq, *out);
+        }
+    }
 
     if (*out == 0) {
         return ORBIS_KERNEL_ERROR_ETIMEDOUT;

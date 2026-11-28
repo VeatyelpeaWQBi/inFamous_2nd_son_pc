@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
+#include <iterator>
 #include <utility>
 #include <boost/preprocessor/stringize.hpp>
 
@@ -43,6 +45,20 @@ static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
 
 #define YIELD_CE() YIELD(ccb_task_name)
 #define YIELD_GFX() YIELD(dcb_task_name)
+// Record long leaf suspensions only. A parent waiting on an indirect buffer
+// covers the child's suspension and would count the same time twice.
+#define AUDIT_GFX_WAIT(reason, operation) do {                                      \
+    const bool audit = Common::PathTrace::DrawPrepAuditActive();                    \
+    const u64 start = audit ? Common::Perf::NowNs() : 0;                            \
+    operation;                                                                      \
+    if (audit) {                                                                    \
+        const u64 end = Common::Perf::NowNs();                                      \
+        if (end - start >= 100'000) {                                               \
+            Common::PathTrace::Emit(Common::PathTrace::Kind::DrawPrepGfxYield,      \
+                                    trace_id, start, end, static_cast<u64>(reason)); \
+        }                                                                           \
+    }                                                                               \
+} while (false)
 #define YIELD_ASC(id) YIELD(acb_task_name[id])
 // A yield of a compute queue task: the graphics queue runs meanwhile (asc_queue routing off).
 #define YIELD_ASC_QUEUE(id)                                                                        \
@@ -198,6 +214,13 @@ void Liverpool::Process(std::stop_token stoken) {
                 trace_asc_dispatch_count = 0;
                 if (rasterizer) rasterizer->BeginAscDispatchBudget();
             }
+            const bool trace_gfx = trace_slice && curr_qid == GfxQueueId;
+            Vulkan::Rasterizer::DrawPhaseBudget draw_phases{};
+            if (trace_gfx) {
+                trace_gfx_slice = true;
+                trace_gfx_draw_ns = trace_gfx_wait_ns = trace_gfx_draws = trace_gfx_waits = 0;
+                if (rasterizer) rasterizer->BeginDrawPhaseBudget();
+            }
             if (curr_qid != GfxQueueId && perf_log.load(std::memory_order_relaxed)) {
                 const u64 resume_start = Common::Perf::NowNs();
                 task.resume();
@@ -205,6 +228,8 @@ void Liverpool::Process(std::stop_token stoken) {
             } else {
                 task.resume();
             }
+            trace_gfx_slice = false;
+            if (trace_gfx && rasterizer) draw_phases = rasterizer->EndDrawPhaseBudget();
             Vulkan::Rasterizer::AscDispatchBudget dispatch_budget{};
             if (trace_asc_work && rasterizer) {
                 dispatch_budget = rasterizer->EndAscDispatchBudget();
@@ -214,6 +239,19 @@ void Liverpool::Process(std::stop_token stoken) {
                 if (end - slice_start >= 50'000) {
                     const u64 trace_id = NextId();
                     Emit(Kind::CpQueueSlice, trace_id, slice_start, end, curr_qid, task.done());
+                    if (trace_gfx) {
+                        Emit(Kind::CpGfxSliceAccount, trace_id, trace_gfx_draw_ns,
+                             trace_gfx_wait_ns, trace_gfx_draws, trace_gfx_waits);
+                        const auto& phase = draw_phases.ns;
+                        Emit(Kind::CpGfxDrawPhases, trace_id, phase[0], phase[1], phase[2],
+                             phase[3]);
+                        Emit(Kind::CpGfxDrawPhasesHi, trace_id, phase[4], phase[5], phase[6],
+                             phase[7]);
+                        Emit(Kind::CpGfxDrawPhaseCounts, trace_id, draw_phases.direct,
+                             draw_phases.indirect);
+                        Emit(Kind::CpGfxBindSplit, trace_id, draw_phases.bind_buffers_ns,
+                             draw_phases.bind_textures_ns, draw_phases.bind_dma_ns);
+                    }
                     if (trace_asc_work) {
                         Emit(Kind::CpAscSliceWork, trace_id, trace_asc_dispatch_ns,
                              trace_asc_release_ns, trace_asc_dispatch_count);
@@ -333,11 +371,159 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
+namespace {
+
+/// Word ranges HashGraphicsKeyInputs reads. Shader user data is past the program header and is
+/// not included: draws rewrite it without changing the pipeline.
+struct KeySpan {
+    u32 first;
+    u32 last;
+};
+
+const KeySpan* GraphicsKeySpans(const AmdGpu::Regs& regs, u32& count) {
+    static KeySpan spans[24];
+    static u32 n = 0;
+    if (n != 0) {
+        count = n;
+        return spans;
+    }
+    const auto base = reinterpret_cast<uintptr_t>(regs.reg_array.data());
+    const auto add = [&](const void* pointer, size_t bytes) {
+        const auto begin = reinterpret_cast<uintptr_t>(pointer);
+        ASSERT(begin >= base && (begin - base) % sizeof(u32) == 0);
+        ASSERT(n < std::size(spans));
+        spans[n++] = {static_cast<u32>((begin - base) / sizeof(u32)),
+                      static_cast<u32>((begin - base + bytes + sizeof(u32) - 1) / sizeof(u32))};
+    };
+    add(reinterpret_cast<const char*>(&regs.ps_program),
+        offsetof(AmdGpu::ShaderProgram, user_data));
+    add(reinterpret_cast<const char*>(&regs.vs_program),
+        offsetof(AmdGpu::ShaderProgram, user_data));
+    add(&regs.stage_enable, sizeof(regs.stage_enable));
+    add(&regs.primitive_type, sizeof(regs.primitive_type));
+    add(&regs.polygon_control, sizeof(regs.polygon_control));
+    add(&regs.clipper_control, sizeof(regs.clipper_control));
+    add(&regs.depth_render_override, sizeof(regs.depth_render_override));
+    add(&regs.depth_buffer, sizeof(regs.depth_buffer));
+    add(&regs.color_shader_mask, sizeof(regs.color_shader_mask));
+    add(&regs.color_target_mask, sizeof(regs.color_target_mask));
+    add(&regs.color_control, sizeof(regs.color_control));
+    add(&regs.color_export_format, sizeof(regs.color_export_format));
+    add(&regs.z_export_format, sizeof(regs.z_export_format));
+    // ps_input_ena, ps_input_addr, num_interp and barycentric_control are one contiguous run.
+    // num_interp is a bitfield between ps_input_addr and barycentric_control.
+    const auto* input_begin = reinterpret_cast<const char*>(&regs.ps_input_ena);
+    const auto* input_end = reinterpret_cast<const char*>(&regs.barycentric_control) +
+                            sizeof(regs.barycentric_control);
+    add(input_begin, static_cast<size_t>(input_end - input_begin));
+    add(&regs.vs_output_control, sizeof(regs.vs_output_control));
+    add(&regs.depth_shader_control, sizeof(regs.depth_shader_control));
+    add(&regs.aa_config, sizeof(regs.aa_config));
+    add(&regs.ls_hs_config, sizeof(regs.ls_hs_config));
+    add(&regs.vgt_instance_step_rate_0, sizeof(u32) * 2);
+    ASSERT(reinterpret_cast<uintptr_t>(&regs.vgt_instance_step_rate_1) ==
+           reinterpret_cast<uintptr_t>(&regs.vgt_instance_step_rate_0) + sizeof(u32));
+    add(regs.blend_control.data(), sizeof(regs.blend_control));
+    add(regs.ps_inputs.data(), sizeof(regs.ps_inputs));
+    add(regs.color_buffers, sizeof(regs.color_buffers));
+
+    alignas(AmdGpu::Regs) static unsigned char probe_storage[sizeof(AmdGpu::Regs)];
+    auto* probe = reinterpret_cast<AmdGpu::Regs*>(probe_storage);
+    std::memset(probe, 0, sizeof(AmdGpu::Regs));
+    probe->num_interp = 0x3f;
+    u32 interp_word = 0;
+    bool found_interp = false;
+    for (u32 word = 0; word < AmdGpu::Regs::NumRegs; ++word) {
+        if (probe->reg_array[word] != 0) {
+            interp_word = word;
+            found_interp = true;
+            break;
+        }
+    }
+    std::memset(probe, 0, sizeof(AmdGpu::Regs));
+    ASSERT(found_interp);
+    bool covered = false;
+    for (u32 i = 0; i < n; ++i) {
+        if (interp_word >= spans[i].first && interp_word < spans[i].last) {
+            covered = true;
+            break;
+        }
+    }
+    if (!covered) {
+        ASSERT(n < std::size(spans));
+        spans[n++] = {interp_word, interp_word + 1};
+    }
+    count = n;
+    return spans;
+}
+
+bool GraphicsKeyRegsChanged(const AmdGpu::Regs& regs, u32 reg_addr, const void* payload,
+                            size_t bytes) {
+    if (bytes == 0 || reg_addr >= AmdGpu::Regs::NumRegs) {
+        return false;
+    }
+    u32 span_count = 0;
+    const KeySpan* spans = GraphicsKeySpans(regs, span_count);
+    const u32 end = reg_addr + static_cast<u32>((bytes + sizeof(u32) - 1) / sizeof(u32));
+    bool overlaps = false;
+    for (u32 i = 0; i < span_count; ++i) {
+        if (reg_addr < spans[i].last && spans[i].first < end) {
+            overlaps = true;
+            break;
+        }
+    }
+    if (!overlaps) {
+        return false;
+    }
+    return std::memcmp(&regs.reg_array[reg_addr], payload, bytes) != 0;
+}
+
+} // namespace
+
+void Liverpool::NoteGraphicsKeyWrite(u32 reg_addr, const void* payload, size_t bytes) noexcept {
+    if (GraphicsKeyRegsChanged(regs, reg_addr, payload, bytes)) {
+        ++graphics_key_input_gen;
+    }
+}
+
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
-                                           u64 scout_seq) {
+                                           u64 scout_seq, u64 queued_ns, u64 root_start_ns) {
     FIBER_ENTER(dcb_task_name);
+    if (queued_ns && !root_start_ns) root_start_ns = Common::Perf::NowNs();
 
     const u64 trace_id = Common::PathTrace::NextId();
+    const bool audit_blocks = Common::PathTrace::DrawPrepAuditActive();
+    u64 block_begin = 0, draw_begin = 0, draw_ns = 0, draw_count = 0;
+    auto flush_block = [&](u64 end) {
+        if (draw_count) {
+            Common::PathTrace::Emit(Common::PathTrace::Kind::DrawPrepCommandBlock,
+                                    trace_id, block_begin, end, draw_ns, draw_count);
+            draw_count = draw_ns = 0;
+        }
+    };
+    u64 last_draw_end = 0;
+    u64 draw_account_start = 0;
+    auto begin_draw = [&](const void* packet) {
+        BeginScoutDraw(packet);
+        if (trace_gfx_slice) draw_account_start = Common::Perf::NowNs();
+        if (audit_blocks) {
+            draw_begin = Common::Perf::NowNs();
+            if (!draw_count) block_begin = draw_begin;
+        }
+    };
+    auto end_draw = [&] {
+        if (trace_gfx_slice && draw_account_start) {
+            trace_gfx_draw_ns += Common::Perf::NowNs() - draw_account_start;
+            ++trace_gfx_draws;
+            draw_account_start = 0;
+        }
+        if (audit_blocks) {
+            last_draw_end = Common::Perf::NowNs();
+            draw_ns += last_draw_end - draw_begin;
+            if (++draw_count == 256) flush_block(last_draw_end);
+        }
+        EndScoutDraw();
+    };
     const bool census = trace_id && ((trace_id ^ (trace_id >> 4) ^ (trace_id >> 9)) & 15) == 0;
     const size_t initial_dcb_size = dcb.size();
     size_t candidate_words = 0;
@@ -371,6 +557,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     const auto& perf_log = Common::Perf::GetTuning().perf_log;
     const auto write_context_regs = [&](u32 reg_addr, const void* payload, size_t bytes) {
         auto* const dst = &regs.reg_array[reg_addr];
+        // Hashed pipeline-key fields only. User-data writes do not reach this comparator.
+        NoteGraphicsKeyWrite(reg_addr, payload, bytes);
         // The serial only serves the consecutive-draw statistics. While those are off, a write
         // invalidates the earlier observation without comparing the register values.
         if (!perf_log.load(std::memory_order_relaxed) || std::memcmp(dst, payload, bytes) != 0) {
@@ -395,7 +583,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             ++gfx_packets_since_yield >= yield_packets) {
             gfx_packets_since_yield = 0;
             Common::Perf::Add(Common::Perf::GfxYields);
-            YIELD_GFX();
+            AUDIT_GFX_WAIT(0, YIELD_GFX()); // Periodic yield to pending compute.
         }
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
@@ -461,6 +649,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
                 switch (nop->data_block[0]) {
                 case PM4CmdNop::PayloadType::PatchedFlip: {
+                    if (queued_ns) {
+                        Common::PathTrace::Emit(Common::PathTrace::Kind::FlipCommandTiming,
+                                                trace_id, queued_ns, root_start_ns, Common::Perf::NowNs());
+                    }
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
                     Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
@@ -512,6 +704,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::ClearState: {
                 regs.SetDefaults();
                 ++context_reg_changes;
+                ++graphics_key_input_gen;
                 break;
             }
             case PM4ItOpcode::SetConfigReg: {
@@ -605,8 +798,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                  (set_data->reg_offset - 0x200);
                     std::memcpy(addr, header + 2, set_size);
                 } else {
-                    std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
-                                header + 2, set_size);
+                    const u32 reg_addr = Regs::ShRegWordOffset + set_data->reg_offset;
+                    NoteGraphicsKeyWrite(reg_addr, header + 2, set_size);
+                    std::memcpy(&regs.reg_array[reg_addr], header + 2, set_size);
                 }
                 break;
             }
@@ -638,11 +832,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
-                BeginScoutDraw(header);
+                begin_draw(header);
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(cmd_address),
                                         [&] { rasterizer->Draw(true); });
-                EndScoutDraw();
+                end_draw();
                 break;
             }
             case PM4ItOpcode::DrawIndexOffset2: {
@@ -657,12 +851,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
-                BeginScoutDraw(header);
+                begin_draw(header);
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndexOffset2", fmt::make_format_args(cmd_address),
                     [&] { rasterizer->Draw(true, draw_index_off->index_offset); });
-                EndScoutDraw();
+                end_draw();
                 break;
             }
             case PM4ItOpcode::DrawIndexAuto: {
@@ -675,11 +869,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
-                BeginScoutDraw(header);
+                begin_draw(header);
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto", fmt::make_format_args(cmd_address),
                                         [&] { rasterizer->Draw(false); });
-                EndScoutDraw();
+                end_draw();
                 break;
             }
             case PM4ItOpcode::DrawIndirect: {
@@ -692,7 +886,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
-                BeginScoutDraw(header);
+                begin_draw(header);
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndirect", fmt::make_format_args(cmd_address), [&] {
@@ -700,7 +894,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                  draw_indirect->base_vtx_loc,
                                                  draw_indirect->start_inst_loc);
                     });
-                EndScoutDraw();
+                end_draw();
                 break;
             }
             case PM4ItOpcode::DrawIndirectMulti: {
@@ -713,7 +907,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
-                BeginScoutDraw(header);
+                begin_draw(header);
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndirectMulti", fmt::make_format_args(cmd_address), [&] {
@@ -722,7 +916,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                  draw_indirect->base_vtx_loc,
                                                  draw_indirect->start_inst_loc);
                     });
-                EndScoutDraw();
+                end_draw();
                 break;
             }
             case PM4ItOpcode::DrawIndexIndirect: {
@@ -736,7 +930,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
-                BeginScoutDraw(header);
+                begin_draw(header);
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndexIndirect", fmt::make_format_args(cmd_address), [&] {
@@ -744,7 +938,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                  draw_index_indirect->base_vtx_loc,
                                                  draw_index_indirect->start_inst_loc);
                     });
-                EndScoutDraw();
+                end_draw();
                 break;
             }
             case PM4ItOpcode::DrawIndexIndirectMulti: {
@@ -757,7 +951,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
-                BeginScoutDraw(header);
+                begin_draw(header);
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndexIndirectMulti", fmt::make_format_args(cmd_address), [&] {
@@ -766,7 +960,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             draw_index_indirect->count, 0, draw_index_indirect->base_vtx_loc,
                             draw_index_indirect->start_inst_loc);
                     });
-                EndScoutDraw();
+                end_draw();
                 break;
             }
             case PM4ItOpcode::DrawIndexIndirectCountMulti: {
@@ -779,7 +973,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!rasterizer) {
                     break;
                 }
-                BeginScoutDraw(header);
+                begin_draw(header);
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndexIndirectCountMulti", fmt::make_format_args(cmd_address), [&] {
@@ -791,7 +985,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                 : 0,
                             draw_index_indirect->base_vtx_loc, draw_index_indirect->start_inst_loc);
                     });
-                EndScoutDraw();
+                end_draw();
                 break;
             }
             case PM4ItOpcode::DispatchDirect: {
@@ -991,8 +1185,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     mem_semaphore->Signal();
                     VideoCore::NoteHostWrite();
                 } else {
-                    while (!mem_semaphore->Signaled()) {
-                        YIELD_GFX();
+                    if (!mem_semaphore->Signaled()) {
+                        AUDIT_GFX_WAIT(PM4ItOpcode::MemSemaphore,
+                                       do { YIELD_GFX(); } while (!mem_semaphore->Signaled()));
                     }
                     mem_semaphore->Decrement();
                     VideoCore::NoteHostWrite();
@@ -1011,8 +1206,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
-                while (!rewind->Valid()) {
-                    YIELD_GFX();
+                if (!rewind->Valid()) {
+                    AUDIT_GFX_WAIT(PM4ItOpcode::Rewind,
+                                   do { YIELD_GFX(); } while (!rewind->Valid()));
                 }
                 // The guest CPU validated the commands that follow.
                 Common::Perf::Add(Common::Perf::EpochRewinds);
@@ -1034,7 +1230,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     num_submits == mapped_queues[GfxQueueId].submits.size()) {
                     const bool measure_wait =
                         Common::Perf::GetTuning().perf_log.load(std::memory_order_relaxed);
-                    const u64 wait_start = measure_wait ? Common::Perf::NowNs() : 0;
+                    const bool audit_wait = Common::PathTrace::DrawPrepAuditActive();
+                    const bool account_wait = trace_gfx_slice;
+                    const u64 wait_start =
+                        (measure_wait || audit_wait || account_wait) ? Common::Perf::NowNs() : 0;
+                    u64 service_ns = 0;
+                    u64 account_service_ns = 0;
                     // Commands from guest threads (readbacks waiting for this thread) are still
                     // served while the label is not written. Compute work submitted meanwhile
                     // runs at once (the PS4 runs it alongside): wait by yielding to it then.
@@ -1045,13 +1246,33 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     while (!(satisfied = vo_port->WaitVoLabelFor(
                                  [&] { return wait_reg_mem->Test(regs.reg_array); },
                                  std::chrono::milliseconds{1}))) {
+                        const u64 service_start =
+                            (audit_wait || account_wait) ? Common::Perf::NowNs() : 0;
                         ProcessCommands();
+                        if (service_start) {
+                            const u64 service_elapsed = Common::Perf::NowNs() - service_start;
+                            if (audit_wait) service_ns += service_elapsed;
+                            if (account_wait) account_service_ns += service_elapsed;
+                        }
                         if (yield_to_compute && asc_submits.load(std::memory_order_relaxed) != 0) {
                             break;
                         }
                     }
-                    if (measure_wait) {
-                        blocked_ns += Common::Perf::NowNs() - wait_start;
+                    if (account_wait) {
+                        const u64 elapsed = Common::Perf::NowNs() - wait_start;
+                        trace_gfx_wait_ns +=
+                            elapsed > account_service_ns ? elapsed - account_service_ns : 0;
+                        ++trace_gfx_waits;
+                    }
+                    if (measure_wait || audit_wait) {
+                        const u64 end = Common::Perf::NowNs();
+                        if (measure_wait) {
+                            blocked_ns += end - wait_start;
+                        }
+                        if (audit_wait) {
+                            Common::PathTrace::Emit(Common::PathTrace::Kind::DrawPrepVoWait,
+                                                    trace_id, wait_start, end, service_ns, satisfied);
+                        }
                     }
                     if (satisfied) {
                         // Written by the presentation, not by the guest CPU: no new upload epoch.
@@ -1059,16 +1280,19 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         break;
                     }
                 }
-                while (!wait_reg_mem->Test(regs.reg_array)) {
-                    YIELD_GFX();
+                if (!wait_reg_mem->Test(regs.reg_array)) {
+                    AUDIT_GFX_WAIT(PM4ItOpcode::WaitRegMem,
+                                   do { YIELD_GFX(); } while (!wait_reg_mem->Test(regs.reg_array)));
                 }
                 OnWaitRegMemSatisfied(*wait_reg_mem);
                 break;
             }
             case PM4ItOpcode::IndirectBuffer: {
+                flush_block(last_draw_end);
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
                 auto task = ProcessGraphics(
-                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
+                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {},
+                    0, queued_ns, root_start_ns);
                 RESUME_GFX(task);
 
                 while (!task.handle.done()) {
@@ -1140,6 +1364,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         scout->Finish(scout_seq);
     }
 
+    flush_block(last_draw_end);
     if (census) {
         Common::PathTrace::Emit(Common::PathTrace::Kind::GfxCommandCensus, trace_id,
                                 initial_dcb_size, ccb.size(), candidate_words, longest_words);
@@ -1314,8 +1539,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid, u6
                              (set_data->reg_offset - 0x200);
                 std::memcpy(addr, header + 2, set_size);
             } else {
-                std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
-                            header + 2, set_size);
+                const u32 reg_addr = Regs::ShRegWordOffset + set_data->reg_offset;
+                NoteGraphicsKeyWrite(reg_addr, header + 2, set_size);
+                std::memcpy(&regs.reg_array[reg_addr], header + 2, set_size);
             }
             break;
         }
@@ -1731,7 +1957,8 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
                 scout->Skip(scout_seq);
             }
         }
-        auto task = ProcessGraphics(dcb, ccb, scout_seq);
+        const u64 queued_ns = Common::PathTrace::IsActive() ? Common::Perf::NowNs() : 0;
+        auto task = ProcessGraphics(dcb, ccb, scout_seq, queued_ns);
         queue.submits.emplace(task.handle);
     }
 

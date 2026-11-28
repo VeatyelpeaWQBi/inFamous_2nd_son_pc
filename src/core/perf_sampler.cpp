@@ -295,6 +295,13 @@ void PollTuning(bool startup) {
         } else if (key == "gpu_profile_draw_hash") {
             tuning.gpu_profile_draw_hash.store(std::strtoull(value.c_str(), nullptr, 16),
                                                std::memory_order_relaxed);
+        } else if (key == "gpu_profile_dense_after_hash") {
+            tuning.gpu_profile_dense_after_hash.store(std::strtoull(value.c_str(), nullptr, 16),
+                                                      std::memory_order_relaxed);
+        } else if (key == "gpu_profile_dense_draw_start") {
+            tuning.gpu_profile_dense_draw_start.store(
+                static_cast<u32>(std::min<u64>(std::strtoull(value.c_str(), nullptr, 10), UINT32_MAX)),
+                std::memory_order_relaxed);
         } else if (key == "gpu_profile_draw_limit") {
             tuning.gpu_profile_draw_limit.store(
                 static_cast<u32>(std::min<u64>(std::strtoull(value.c_str(), nullptr, 10), 4096)),

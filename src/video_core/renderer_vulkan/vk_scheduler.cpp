@@ -233,6 +233,7 @@ struct Scheduler::GpuProfile {
         u64 end;
         u64 hash;
         bool graphics{};
+        u32 draw_ordinal{};
         u64 copy_id{};
         std::array<u32, 3> groups{};
     };
@@ -245,6 +246,7 @@ struct Scheduler::GpuProfile {
         u64 end{NoQuery};
         u64 in_flight{};
         u32 draws{};
+        u32 dense_draws_remaining{};
         u32 compute_dispatches{};
         bool readback{};
         bool active{};
@@ -353,6 +355,7 @@ struct Scheduler::GpuProfile {
     std::array<u32, 3> open_groups{};
     u32 trace_copies_issued{};
     u32 trace_dispatch_order_issued{};
+    u32 trace_dispatch_positions{};
     std::unordered_map<u64, std::pair<u64, u64>> graphics_ns;
     std::unordered_map<u64, u64> graphics_seen;
     u64 graphics_samples_issued{}; // Lifetime budget; report/reset does not replenish it.
@@ -1040,7 +1043,17 @@ void Scheduler::ProfileDispatchBegin(u64 shader_hash, std::array<u32, 3> groups)
         filter && profile->trace_dispatch_order_issued < 100'000) {
         profile->current.dispatch_order.push_back(shader_hash);
     }
-    if (tuning.gpu_profile.load(std::memory_order_relaxed) != 2) {
+    const auto mode = tuning.gpu_profile.load(std::memory_order_relaxed);
+    if (mode == 3 && profile->current.draws >= 7500 && profile->trace_dispatch_positions < 8192 &&
+        std::strcmp(name, "compute") != 0) {
+        using namespace Common::PathTrace;
+        if (const auto id = NextId()) {
+            ++profile->trace_dispatch_positions;
+            Emit(Kind::GpuDispatchPosition, id, CurrentTick(), profile->current.draws,
+                 shader_hash, profile->current.compute_dispatches);
+        }
+    }
+    if (mode != 2) {
         return;
     }
     const u32 limit = tuning.gpu_profile_compute_limit.load(std::memory_order_relaxed);
@@ -1115,6 +1128,7 @@ void Scheduler::ProfileDispatchEnd() {
         .end = number,
         .hash = prof.open_hash,
         .graphics = prof.open_graphics,
+        .draw_ordinal = prof.current.draws,
         .copy_id = prof.open_copy_id,
         .groups = std::exchange(prof.open_groups, {}),
     });
@@ -1123,7 +1137,8 @@ void Scheduler::ProfileDispatchEnd() {
     });
 }
 
-void Scheduler::ProfileDrawBegin(u64 shader_hash) {
+void Scheduler::ProfileDrawBegin(u64 shader_hash, u32 command_flags, u32 count,
+                                 u32 instances_or_stride) {
     if (!profile || !profile->current.active ||
         Common::Perf::GetTuning().gpu_profile.load(std::memory_order_relaxed) != 3) return;
     auto& prof = *profile;
@@ -1134,7 +1149,17 @@ void Scheduler::ProfileDrawBegin(u64 shader_hash) {
         return;
     }
     const u64 seen = prof.graphics_seen[shader_hash]++;
-    if ((seen & 31) != 0) return;
+    const u32 dense_start = tuning.gpu_profile_dense_draw_start.load(std::memory_order_relaxed);
+    const bool dense = dense_start && prof.current.draws >= dense_start &&
+                       prof.current.draws - dense_start < 128;
+    const u64 marker = tuning.gpu_profile_dense_after_hash.load(std::memory_order_relaxed);
+    if (marker && shader_hash == marker) {
+        prof.current.dense_draws_remaining = 64;
+    }
+    const bool after_marker = prof.current.dense_draws_remaining && shader_hash != marker;
+    if (after_marker) --prof.current.dense_draws_remaining;
+    const bool particle_window = filter == 0x24dad4be && limit == 64;
+    if (!particle_window && !dense && !after_marker && (seen & 31) != 0) return;
     u64 number;
     if (!prof.Allocate(number)) return;
     ++prof.graphics_samples_issued;
@@ -1145,6 +1170,7 @@ void Scheduler::ProfileDrawBegin(u64 shader_hash) {
     prof.open_dispatch = number;
     prof.open_hash = shader_hash;
     prof.open_graphics = true;
+    prof.open_groups = {command_flags, count, instances_or_stride};
     prof.open_copy_id = 0;
     Recorder().Record([pool = prof.pool, index = prof.Index(number)](vk::CommandBuffer c) {
         c.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, index);
@@ -1153,6 +1179,14 @@ void Scheduler::ProfileDrawBegin(u64 shader_hash) {
 
 void Scheduler::ProfileDrawEnd() {
     ProfileDispatchEnd();
+}
+
+std::optional<u32> Scheduler::SampledDrawOrdinal(u64 shader_hash) const {
+    if (profile && profile->open_dispatch != GpuProfile::NoQuery && profile->open_graphics &&
+        profile->open_hash == shader_hash) {
+        return profile->current.draws;
+    }
+    return std::nullopt;
 }
 
 void Scheduler::ProfileCountDraw() {
@@ -1247,6 +1281,16 @@ void Scheduler::CollectProfile() {
                     continue; // Demand-copy timestamps are not compute shader work.
                 }
                 if (dispatch.graphics) {
+                    // ProfileCountDraw follows ProfileDrawEnd, so this ordinal is zero-based.
+                    if (const u64 id = Common::PathTrace::NextId()) {
+                        using namespace Common::PathTrace;
+                        Emit(Kind::GpuDrawBounds, id, to_ns(begin), to_ns(finish), session.tick,
+                             std::strcmp(name, "compute") == 0);
+                        Emit(Kind::GpuDrawIdentity, id, dispatch.hash, dispatch.draw_ordinal,
+                             session.draws);
+                        Emit(Kind::GpuDrawCommand, id, dispatch.groups[0], dispatch.groups[1],
+                             dispatch.groups[2]);
+                    }
                     auto& [draw_ns, count] = prof.graphics_ns[dispatch.hash];
                     draw_ns += ns;
                     ++count;
@@ -1468,38 +1512,42 @@ bool DynamicState::BindCache::SkipDescriptors(vk::PipelineBindPoint bind_point,
         }
     };
     // Only plain writes of set 0 are kept (no extension structures, bounded sizes).
-    bool cacheable = set == 0 && writes.size() <= Descriptors::MaxWrites;
-    u32 total_infos = 0;
-    for (const auto& write : writes) {
-        if (write.pNext != nullptr) {
-            cacheable = false;
-            break;
-        }
-        total_infos += write.descriptorCount;
-    }
-    if (!cacheable || total_infos > Descriptors::MaxInfos) {
+    if (set != 0 || writes.size() > Descriptors::MaxWrites) {
         // Another set pushed with an incompatible layout can disturb set 0 too.
         cache.num_writes = ~0U;
         return false;
     }
+    u32 total_infos = 0;
+    for (const auto& write : writes) {
+        if (write.pNext != nullptr || write.descriptorCount > Descriptors::MaxInfos - total_infos) {
+            cache.num_writes = ~0U;
+            return false;
+        }
+        total_infos += write.descriptorCount;
+    }
+    u32 first_changed = 0;
+    u32 info_index = 0;
     bool same = cache.num_writes == writes.size() && cache.layout == layout &&
                 cache.num_infos == total_infos;
     if (same) {
-        u32 info_index = 0;
-        for (u32 w = 0; w < writes.size() && same; ++w) {
-            const auto& write = writes[w];
-            const auto& kept = cache.writes[w];
+        for (; first_changed < writes.size(); ++first_changed) {
+            const auto& write = writes[first_changed];
+            const auto& kept = cache.writes[first_changed];
             if (kept.binding != write.dstBinding || kept.array_element != write.dstArrayElement ||
                 kept.count != write.descriptorCount || kept.type != write.descriptorType) {
                 same = false;
                 break;
             }
             for (u32 i = 0; i < write.descriptorCount; ++i) {
-                if (!(cache.infos[info_index++] == info_at(write, i))) {
+                if (!(cache.infos[info_index + i] == info_at(write, i))) {
                     same = false;
                     break;
                 }
             }
+            if (!same) {
+                break;
+            }
+            info_index += write.descriptorCount;
         }
     }
     if (same) {
@@ -1512,8 +1560,8 @@ bool DynamicState::BindCache::SkipDescriptors(vk::PipelineBindPoint bind_point,
     cache.layout = layout;
     cache.num_writes = static_cast<u32>(writes.size());
     cache.num_infos = total_infos;
-    u32 info_index = 0;
-    for (u32 w = 0; w < writes.size(); ++w) {
+    // Complete writes before the mismatch already match, including every array element.
+    for (u32 w = first_changed; w < writes.size(); ++w) {
         const auto& write = writes[w];
         cache.writes[w] = {write.dstBinding, write.dstArrayElement, write.descriptorCount,
                            write.descriptorType};

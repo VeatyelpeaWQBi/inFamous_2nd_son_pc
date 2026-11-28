@@ -140,6 +140,9 @@ public:
     VAddr track_addr = 0;
     VAddr track_addr_end = 0;
     ImageId depth_id{};
+    /// Depth target this image was last linked to as its stencil, so the search is not repeated.
+    ImageId linked_stencil{};
+    VAddr linked_stencil_addr{};
     u64 depth_uid{};
 
     vk::ImageUsageFlags usage_flags;

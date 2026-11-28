@@ -22,11 +22,14 @@ def stats(values):
     return dict(n=len(values), fps=1000 / statistics.mean(values),
                 mean_ms=statistics.mean(values), p95_ms=ordered[math.ceil(len(values)*.95)-1],
                 p99_ms=ordered[math.ceil(len(values)*.99)-1], max_ms=max(values),
+                slowest_flip_fps=1000 / ordered[-1],
+                below_45_fps=sum(ms * 45 > 1000 for ms in values),
                 over50=sum(v > 50 for v in values), over100=sum(v > 100 for v in values),
                 near50_ms=sum(47 <= v < 53 for v in values))
 
 
 FEEDBACK_ACTIVITY = ("feedback_checkpoint_attempts", "feedback_checkpoint_submits",
+                     "pipeline_reuse_hits", "pipeline_reuse_misses",
                      "feedback_early_complete_submits", "feedback_early_complete_fallbacks",
                      "writer_footprint_proven", "writer_footprint_fallbacks",
                      "writer_footprint_narrowed",
@@ -73,6 +76,7 @@ PATTERNS = {
     "protect_ms": r"protect \d+ \(([\d.]+) ms\)",
     "protect_calls": r"protect (\d+) \(",
     "cp_work_pct": r"gpu thread work (\d+)%",
+    "cp_spin_pct": r"gpu thread work \d+% spin (\d+)%",
     "recorder_commands": r"recorder jobs \d+ commands (\d+)",
     "recorder_sync_ms": r"recorder jobs \d+ commands \d+ syncs \d+ \(([\d.]+) ms\)",
     "recorder_busy_pct": r"recorder jobs \d+ commands \d+ syncs \d+ \([\d.]+ ms\) busy (\d+)%",
@@ -164,6 +168,8 @@ def analyze(session):
         trial["scene_before"] = {k: (cycle.get("before") or {}).get(k)
                                  for k in ("draws_per_frame", "dispatches_per_frame")}
         trial["requested_tuning"] = cycle.get("requested_tuning", {})
+        if capture.get("pipeline_reuse") in ("on", "off"):
+            trial["requested_tuning"]["pipeline_flat_reuse"] = capture["pipeline_reuse"] == "on"
         trial["requested_ini_tuning"] = cycle.get("requested_ini_tuning")
         if not cycle.get("release"):
             result["trials"].append(trial)
@@ -193,7 +199,8 @@ def analyze(session):
         trial["windows"] = {}
         for label, begin, end in [("baseline", -10, 0), ("super_0_12", 0, 12),
                                   ("early", 0, 3), ("peak", 3, 8),
-                                  ("late", 8, 12), ("recovery", 12, 25), ("tail", 25, 30)]:
+                                  ("late", 8, 12), ("recovery", 12, 25), ("tail", 25, 30),
+                                  ("super_2_4", 2, 4), ("super_4_8", 4, 8), ("super_9_12", 9, 12)]:
             low, high = bisect_left(timestamps, at+begin*1e9), bisect_left(timestamps, at+end*1e9)
             trial["windows"][label] = stats(intervals[low:high])
         first_flip = bisect_left(timestamps, at)
@@ -261,6 +268,9 @@ def analyze(session):
     result["variant_order"] = batch_state.get("variant_order")
     for trial in result["trials"]:
         trial["comparison_eligible"] = trial["status"] == "collected"
+        if capture.get("pipeline_reuse") in ("on", "off") and not trial.get("tuning_verified"):
+            trial["comparison_eligible"] = False
+            result["comparison_warnings"].append("Pipeline reuse setting unverified during release.")
         if observe_environment and not trial.get('environment', {}).get('qualified'):
             trial['comparison_eligible'] = False
             result['comparison_warnings'].append('External load observation did not qualify; no candidate elimination or performance acceptance.')

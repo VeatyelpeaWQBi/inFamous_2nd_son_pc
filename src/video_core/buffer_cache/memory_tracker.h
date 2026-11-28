@@ -212,6 +212,34 @@ public:
         return true;
     }
 
+    /// Stream copies: GPU-modified and GPU-owned bits of the same regions. False when the range
+    /// does not fit in two regions.
+    bool GetGpuVersions(VAddr cpu_addr, u64 size, std::array<u64, 2>& versions) noexcept {
+        if (size == 0 || cpu_addr >= MAX_CPU_ADDRESS || size > MAX_CPU_ADDRESS - cpu_addr) {
+            return false;
+        }
+        const u64 first = cpu_addr >> HIGHER_PAGE_BITS;
+        const u64 last = (cpu_addr + size - 1) >> HIGHER_PAGE_BITS;
+        if (last - first > 1) {
+            return false;
+        }
+        const auto* region = top_tier[first];
+        if (!region) {
+            return false;
+        }
+        versions[0] = region->GpuVersion();
+        if (first == last) {
+            versions[1] = 0;
+            return true;
+        }
+        const auto* next = top_tier[last];
+        if (!next) {
+            return false;
+        }
+        versions[1] = next->GpuVersion();
+        return true;
+    }
+
     /// Write merge: whether some pages have a snapshot (cheap check before looking them up).
     [[nodiscard]] bool HasPageSnapshots() const noexcept {
         return num_snapshots.load(std::memory_order_acquire) != 0;

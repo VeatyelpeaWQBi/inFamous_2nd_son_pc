@@ -869,6 +869,8 @@ struct Tuning {
     /// Optional draw filter and per-profiler-lifetime sample budget. Both zero in full/baseline.
     std::atomic<u64> gpu_profile_draw_hash{0};
     std::atomic<u32> gpu_profile_draw_limit{0};
+    std::atomic<u32> gpu_profile_dense_draw_start{0};
+    std::atomic<u64> gpu_profile_dense_after_hash{0};
     /// Startup-only bounded asynchronous CPU path trace, enabled explicitly by the launcher.
     std::atomic<bool> path_trace{false};
     /// Default-off FeedbackLinkSample instrument (M2-A). Never enable from ordinary run.bat.

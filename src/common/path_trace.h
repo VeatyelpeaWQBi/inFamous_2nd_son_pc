@@ -27,7 +27,32 @@ enum class Kind : u32 {
     DrawPrepIdentity, DrawPrepLimit,
     DrawPrepPhase,
     ReadPrefetchJob, ReadPrefetchBatch,
-    DrawPrepDispatch,
+    DrawPrepDispatch, DrawPrepReuseHit, DrawPrepBufferDuplicates,
+    DrawPrepDispatchShader,
+    DrawPrepObtainPath,
+    DrawPrepVoWait,
+    DrawPrepGfxYield,
+    DrawPrepCommandBlock,
+    DrawPrepGraphicsObtainPath,
+    DrawPrepBindingSplit,
+    DrawPrepGraphicsRanges,
+    DrawPrepLargeArenaReads,
+    DrawPrepLookup,
+    GpuDrawBounds,
+    GpuDrawIdentity,
+    GpuDispatchPosition,
+    GpuDrawCommand,
+    GpuIndirectArguments,
+    GpuFragmentInvocations,
+    GpuParticleState,
+    FlipEqueueWait,
+    FlipIrqCallback,
+    FlipCommandTiming,
+    CpGfxSliceAccount,
+    CpGfxDrawPhases,
+    CpGfxDrawPhasesHi,
+    CpGfxDrawPhaseCounts,
+    CpGfxBindSplit,
 };
 // Explicit startup-only diagnostic. No allocation, file I/O, mutex, or wait in Emit/NextId.
 // IDs identify one request, NOT one rendered frame. guest_frame is contextual SubmitDone count.
@@ -77,6 +102,7 @@ private:
 };
 void EmitFlipRegistration(u64 id, u64 buffer_id, u64 flip_arg) noexcept;
 bool IsFlipCaller(u32 tid) noexcept;
+u64 FlipCallerWaitStart() noexcept;
 bool IsSampledParticleLabel(u64 address) noexcept;
 void EmitFlipCallerSample(u32 tid, u64 rip, u64 frame_return_hint, u64 label_hint,
                           u32 label_threshold) noexcept;

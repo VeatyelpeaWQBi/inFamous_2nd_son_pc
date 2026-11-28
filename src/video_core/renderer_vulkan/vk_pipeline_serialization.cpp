@@ -33,7 +33,9 @@ static u32 BinaryVersionFor(const Shader::Info& info) {
     const u32 variant = common_shader_variant |
                         (info.hw_stage == Shader::HwStage::Compute ? compute_shader_variant << 1
                                                                   : 0u);
-    return ShaderBinaryVersion + variant * 100u;
+    const u32 particle_hardware =
+        info.hw_stage == Shader::HwStage::Fragment && info.pgm_hash == 0x24dad4be ? 4u : 0u;
+    return ShaderBinaryVersion + (variant + particle_hardware) * 100u;
 }
 } // namespace Serialization
 
@@ -428,6 +430,34 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage,
                         XXH3_64bits(replacement.data(), replacement_size) == replacement_hash) {
                         spv = std::move(replacement);
                         LOG_INFO(Render_Vulkan, "C73 scan experiment: verified SPIR-V replacement");
+                    }
+                }
+            }
+        }
+        if (program->info.pgm_hash == 0x24dad4be && perm_idx <= 1 &&
+            program->info.hw_stage == Shader::HwStage::Fragment) {
+            if (const char* path = std::getenv("IFSS_PARTICLE_DEGAMMA_SPV"); path && *path) {
+                const auto fingerprint = [](const std::vector<u32>& words) {
+                    u64 hash = 14695981039346656037ULL;
+                    for (const auto word : words) {
+                        for (unsigned shift = 0; shift < 32; shift += 8)
+                            hash = (hash ^ ((word >> shift) & 0xff)) * 1099511628211ULL;
+                    }
+                    return hash;
+                };
+                std::ifstream file{path, std::ios::binary | std::ios::ate};
+                const auto bytes = file.tellg();
+                if (spv.size() == 29644 / 4 && fingerprint(spv) == 0x26ff594e2afe816dULL &&
+                    (bytes == std::streamoff(26408) || bytes == std::streamoff(27920))) {
+                    std::vector<u32> replacement(static_cast<size_t>(bytes) / sizeof(u32));
+                    file.seekg(0);
+                    if (file.read(reinterpret_cast<char*>(replacement.data()), bytes)) {
+                        const auto hash = fingerprint(replacement);
+                        if (hash == 0x9bd2c7f9c7b18711ULL || hash == 0x350927ffbddeb5e6ULL) {
+                            spv = std::move(replacement);
+                            LOG_INFO(Render_Vulkan, "Particle degamma experiment perm {} hash {:016x}",
+                                     perm_idx, hash);
+                        }
                     }
                 }
             }

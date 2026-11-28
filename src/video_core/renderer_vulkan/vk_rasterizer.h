@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include <boost/container/small_vector.hpp>
 
 #include <algorithm>
 #include <array>
@@ -183,6 +184,25 @@ public:
         trace_asc_dispatch = false;
         return asc_dispatch_budget;
     }
+    // Eight direct-draw phases, also used for the matching regions of an indirect draw.
+    // [0] prelude, [1] pipeline, [2] state, [3] resources, [4] attachments and barriers,
+    // [5] descriptors, [6] rendering commands, [7] the draw and the rest.
+    struct DrawPhaseBudget {
+        std::array<u64, 8> ns{};
+        u64 direct{};
+        u64 indirect{};
+        u64 bind_buffers_ns{};
+        u64 bind_textures_ns{};
+        u64 bind_dma_ns{};
+    };
+    void BeginDrawPhaseBudget() noexcept {
+        draw_phase_budget = {};
+        trace_draw_phases = true;
+    }
+    [[nodiscard]] DrawPhaseBudget EndDrawPhaseBudget() noexcept {
+        trace_draw_phases = false;
+        return draw_phase_budget;
+    }
 
     /// The command processor translates the commands of one of the guest's asynchronous compute
     /// queues (asc_queue: their dispatches, copies and fills run on the compute queue).
@@ -334,9 +354,71 @@ private:
     bool draw_prep_audit_requested{};
     bool draw_prep_cap_reported{};
     u64 draw_prep_ordinal{}, draw_prep_samples{}, draw_prep_dispatch_ordinal{};
+    struct BufferDuplicateAudit {
+        struct Key {
+            VAddr address;
+            u64 size;
+            bool formatted;
+            bool operator==(const Key&) const = default;
+        };
+        boost::container::small_vector<Key, 16> reads;
+        u32 calls{}, duplicates{};
+        u64 total_ns{}, duplicate_ns{};
+        void Note(Key key, bool written, u64 ns);
+        std::optional<u64> dispatch_shader;
+        u64 vertex_shader{}, fragment_shader{};
+        u64 large_read_calls{}, large_read_bytes{}, large_read_ns{}, large_read_max_ns{};
+        struct PathCost {
+            u64 calls{};
+            u64 total_ns{};
+            u64 max_ns{};
+            u64 range_bytes{};
+        };
+        std::array<PathCost, static_cast<size_t>(VideoCore::BufferCache::ObtainPath::Count)> paths{};
+        void Finish(bool dispatch);
+    };
+    BufferDuplicateAudit* buffer_duplicate_audit{};
     // Set only for a direct draw that is not one of the nine phase samples.
     bool trace_draw_buffer_detail{};
+    u64 draw_detail_vs{}, draw_detail_ps{}, draw_detail_textures_ns{};
     std::array<u64, 4> draw_prep_buffer_detail{}; // obtain, invalidate, hazard, full bind
+
+    class DrawPhaseScope {
+    public:
+        DrawPhaseScope(Rasterizer& rasterizer, bool indirect) noexcept
+            : budget{rasterizer.trace_draw_phases ? &rasterizer.draw_phase_budget : nullptr} {
+            if (budget) {
+                last = Common::Perf::NowNs();
+                ++(indirect ? budget->indirect : budget->direct);
+            }
+        }
+        DrawPhaseScope(const DrawPhaseScope&) = delete;
+        DrawPhaseScope& operator=(const DrawPhaseScope&) = delete;
+        ~DrawPhaseScope() {
+            Finish();
+        }
+        void Next() noexcept {
+            Finish();
+            if (budget && phase < 7) {
+                ++phase;
+            }
+        }
+
+    private:
+        void Finish() noexcept {
+            if (!budget || phase >= 8) {
+                return;
+            }
+            const u64 end = Common::Perf::NowNs();
+            budget->ns[phase] += end - last;
+            last = end;
+        }
+        DrawPhaseBudget* budget{};
+        u64 last{};
+        u32 phase{};
+    };
+    DrawPhaseBudget draw_phase_budget{};
+    bool trace_draw_phases{};
 
     class DispatchBudgetScope {
     public:
@@ -457,6 +539,7 @@ private:
     std::vector<Probe> probes;
     StagingBufferRef probe_staging{};
     u32 probe_used{};
+    u32 profiled_indirect_copies{};
     /// Frame x-ray: the vertex buffer ranges bound by the last draw (dump_after "hash:vb").
     struct BoundVertexRange {
         VAddr base;
@@ -503,7 +586,6 @@ private:
         u32 index;
         VideoCore::ImageId image;
         VideoCore::SubresourceRange range;
-        bool is_storage;
     };
     boost::container::static_vector<DescriptorImageUse, Shader::NUM_IMAGES> descriptor_image_uses;
 
@@ -551,6 +633,9 @@ private:
     };
     static constexpr u32 NumTexMemoBits = 12;
     static constexpr size_t NumTexMemos = size_t{1} << NumTexMemoBits;
+    static constexpr size_t TexMemoIndex(u64 key) noexcept {
+        return (key * 0x9E3779B97F4A7C15ULL) >> (64 - NumTexMemoBits);
+    }
     std::unique_ptr<std::array<TexMemo, NumTexMemos>> tex_memos;
     /// Per binding of BindTextures: what the binding was made from, whether the memo gave it
     /// (no refresh check needed), its memo entry to complete, and the view it remembers.
@@ -559,7 +644,7 @@ private:
         AmdGpu::Image tsharp{};
         u32 index{};
         bool fresh{};
-        TexMemo* memo{};
+        u64 pending_memo_key{};
         const void* view_backing{};
         VideoCore::ImageViewId view_id{};
     };

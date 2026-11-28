@@ -62,8 +62,13 @@ def summarize_v2(samples, eop_count):
     if any(not rows for rows in targets.values()):
         raise ValueError('Window is missing a phase or the independent whole-draw control')
     scale = 256 * 9 / eop_count / 1e6
-    estimate = {name: sum(s['measured_ns'] for s in targets[i]) * scale
-                for i, name in enumerate(PHASES)}
+    estimate, largest_samples = {}, {}
+    for i, name in enumerate(PHASES):
+        durations = [s['measured_ns'] for s in targets[i]]
+        total = sum(durations)
+        largest = max(durations)
+        estimate[name] = total * scale
+        largest_samples[name] = dict(max_us=largest / 1000, share=largest / total if total else None)
     control = sum(s['measured_ns'] for s in targets[8]) * scale
     groups = defaultdict(dict)
     for s in samples:
@@ -86,6 +91,7 @@ def summarize_v2(samples, eop_count):
                 complete_eop_intervals=eop_count, samples_per_target={i: len(r) for i, r in targets.items()},
                 estimated_direct_draw_cpu_ms_per_eop=control,
                 estimated_phase_cpu_ms_per_eop=estimate,
+                largest_phase_sample=largest_samples,
                 phase_sum_to_whole_control_ratio=sum(estimate.values()) / control if control else None,
                 balanced_nine_block_groups=len(balanced),
                 balanced_phase_sum_to_whole_ratio=balanced_phase/balanced_whole if balanced_whole else None,
@@ -154,6 +160,23 @@ def summarize(samples, eop_count):
                 largest_shader_pairs=largest[:16])
 
 
+def verify_draw_path(cycle, pool):
+    for phase in ("before", "after"):
+        point = cycle[phase]
+        if pool:
+            if (point.get("feedback_arena_pool_group_records") != 2048 or
+                    point.get("feedback_arena_pool_stride") != 256 or
+                    point.get("feedback_arena_pool_capacity") != 2048 or
+                    point.get("feedback_arena_pool_overflows") != [0, 0] or
+                    len(point.get("feedback_arena_pool_moves", [])) != 2 or
+                    not all(v > 0 for v in point["feedback_arena_pool_moves"])):
+                raise ValueError("Compact pool geometry/capacity/use was not verified")
+        elif (cycle.get("variant") != "baseline" or point.get("compute_barrier_scope") is not False or
+              point.get("feedback_arena_pool_group_records") != 0 or
+              point.get("feedback_arena_pool_moves") != [0, 0]):
+            raise ValueError("Default draw path was not verified")
+
+
 def analyze(session):
     summary = analyze_session(session)
     launch, preflight, meta = (load(session / name) for name in
@@ -161,23 +184,26 @@ def analyze(session):
     cycle, = load(session / "super-rounds.json")
     trial, = summary["trials"]
     request = load(ROOT / launch["super_capture_batch"] / "capture.json")
+    pool = request.get("candidate") == "feedback-arena-pool"
     if (not launch.get("super_capture") or (ROOT / request["session"]).resolve() != session.resolve() or
             request.get("status") != "collected" or not request.get("critical_capture") or
-            not request.get("draw_prep_audit") or not request.get("normal_rendering") or
-            request.get("candidate") != "feedback-arena-pool" or request.get("candidate_baseline") is not False or
+            not request.get("draw_prep_audit") or request.get("normal_rendering") is not pool or
+            request.get("experiment") != "none" or request.get("candidate") not in ("none", "feedback-arena-pool") or
+            request.get("candidate_baseline") is not False or
             request.get("rounds_per_profile") != 1 or request.get("profiles") != ["lightweight"]):
         raise ValueError("Expected the matching owned one-release draw-audit batch")
     if (not summary.get("complete") or summary.get("exit_code") != 0 or
             launch.get("source_game_written") or launch.get("progress_published") or
             not launch.get("draw_prep_audit") or
-            not launch.get("feedback_arena_pool_candidate") or
+            launch.get("feedback_arena_pool_candidate") is not pool or
             preflight["runtime_sha256"] != launch["runtime_sha256"] or
             preflight["game_sha256"] != launch["game_sha256"] or
             trial.get("status") != "collected" or not trial.get("warm") or
-            not trial.get("meter_consumed") or not trial.get("tuning_verified") or
+            not trial.get("meter_consumed") or trial.get("kind") != "measurement" or
+            (trial["requested_tuning"] and not trial.get("tuning_verified")) or
             any(trial.get("compile_delta", {}).values()) or
-            trial["requested_tuning"].get("compute_barrier_scope") != 1):
-        raise ValueError("Expected a pinned, complete, warm compact-pool draw diagnostic")
+            (pool and trial["requested_tuning"].get("compute_barrier_scope") != 1)):
+        raise ValueError("Expected a pinned, complete, warm draw diagnostic with matching tuning")
     protocol = meta.get('draw_prep_protocol', 1)
     if protocol not in (1, 2):
         raise ValueError('Unknown draw diagnostic protocol')
@@ -189,18 +215,28 @@ def analyze(session):
             not meta.get("draw_prep_audit") or meta.get("draw_prep_sample_period") != 256 or
             meta.get("draw_prep_sample_cap") != 65536):
         raise ValueError("Draw audit is missing, incomplete or over its budget")
-    for phase in ("before", "after"):
-        point = cycle[phase]
-        if (point.get("feedback_arena_pool_group_records") != 2048 or
-                point.get("feedback_arena_pool_stride") != 256 or
-                point.get("feedback_arena_pool_capacity") != 2048 or
-                any(point.get("feedback_arena_pool_overflows", [1, 1])) or
-                not all(v > 0 for v in point.get("feedback_arena_pool_moves", [0, 0]))):
-            raise ValueError("Compact pool geometry/capacity/use was not verified")
+    verify_draw_path(cycle, pool)
     clock = meta["start"]
     origin = (clock["ns_before"] + clock["ns_after"]) // 2
     release = origin + (cycle["release"]["qpc_after"] - clock["qpc"]) * 10**9 // clock["frequency"]
     groups, flips, previous = defaultdict(list), defaultdict(list), {}
+    dispatches = []
+    reuse_hits = []
+    vo_waits = []
+    split_enabled = meta.get("draw_prep_binding_split_version") == 1
+    binding_details = {}
+    binding_splits = {}
+    command_blocks = defaultdict(list)
+    duplicate_samples = []
+    dispatch_totals = {}
+    graphics_totals = {}
+    graphics_paths = defaultdict(dict)
+    ranges_enabled = meta.get("draw_prep_graphics_ranges_version") == 1
+    graphics_ranges = {}
+    large_reads_enabled = meta.get("draw_prep_large_arena_reads_version") == 1
+    large_reads = {}
+    shader_ids = {}
+    obtain_paths = defaultdict(dict)
     first_ns, last_ns, rows = None, None, 0
     with (session / "path-trace.csv").open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
@@ -221,6 +257,77 @@ def analyze(session):
                 groups[row["id"]].append(row)
             elif row["event"] == "flip_eop_register":
                 flips[thread].append(ns)
+            elif row["event"] == "draw_prep_buffer_duplicates":
+                kind, packed, total, repeated = (row[k] for k in 'abcd')
+                calls, duplicates = divmod(packed, 1 << 32)
+                if (kind not in (0, 1) or duplicates > calls or repeated > total
+                        or (not duplicates and repeated) or (not calls and total)):
+                    raise ValueError("Invalid duplicate buffer counters")
+                duplicate_samples.append((ns, kind, calls, duplicates, total, repeated))
+                if not kind and meta.get("draw_prep_graphics_obtain_version") == 1:
+                    key = thread, row["id"]
+                    if key in graphics_totals:
+                        raise ValueError("Duplicate graphics obtain sample")
+                    graphics_totals[key] = ns, calls, total
+                if kind and meta.get("draw_prep_obtain_path_version") == 1:
+                    key = thread, row["id"]
+                    if key in dispatch_totals:
+                        raise ValueError("Duplicate dispatch obtain sample")
+                    dispatch_totals[key] = ns, calls, total
+            elif row["event"] == "draw_prep_dispatch_shader":
+                key = thread, row["id"]
+                if key in shader_ids:
+                    raise ValueError("Duplicate dispatch shader identity")
+                shader_ids[key] = row["a"]
+            elif row["event"] in ("draw_prep_obtain_path", "draw_prep_graphics_obtain_path"):
+                paths = graphics_paths if row["event"] == "draw_prep_graphics_obtain_path" else obtain_paths
+                key = thread, row["id"]
+                path, calls, total, longest = (row[k] for k in "abcd")
+                if (path not in range(7) or calls <= 0 or not 0 <= longest <= total <= calls * longest
+                        or path in paths[key]):
+                    raise ValueError("Invalid obtain path counters")
+                paths[key][path] = calls, total, longest
+            elif split_enabled and row["event"] == "draw_prep_buffer_detail":
+                key = thread, row["id"]
+                if key in binding_details:
+                    raise ValueError("Duplicate graphics binding detail")
+                binding_details[key] = row["d"]
+            elif split_enabled and row["event"] == "draw_prep_binding_split":
+                key = thread, row["id"]
+                if key in binding_splits:
+                    raise ValueError("Duplicate graphics binding split")
+                binding_splits[key] = ns, row["a"], row["b"], row["c"], row["d"]
+            elif row["event"] == "draw_prep_large_arena_reads":
+                key = thread, row["id"]
+                if not large_reads_enabled or key in large_reads:
+                    raise ValueError("Unexpected or duplicate large arena read sample")
+                large_reads[key] = tuple(row[k] for k in "abcd")
+            elif row["event"] == "draw_prep_graphics_ranges":
+                key = thread, row["id"], row["c"]
+                if not ranges_enabled or key in graphics_ranges:
+                    raise ValueError("Unexpected or duplicate graphics range")
+                graphics_ranges[key] = row["a"], row["b"], row["d"]
+            elif row["event"] == "draw_prep_command_block":
+                begin, end, draws_ns, count = (row[k] for k in "abcd")
+                if not (0 <= begin <= end <= ns and 0 <= draws_ns <= end - begin
+                        and 1 <= count <= 256):
+                    raise ValueError("Invalid graphics command block")
+                command_blocks[thread].append((begin, end, draws_ns, count))
+            elif row["event"] == "draw_prep_vo_wait":
+                begin, end, service, satisfied = (row[k] for k in "abcd")
+                if not (0 <= begin <= end <= ns and 0 <= service <= end - begin
+                        and satisfied in (0, 1)):
+                    raise ValueError("Invalid video output wait interval")
+                vo_waits.append((thread, begin, end, service))
+            elif row["event"] == "draw_prep_reuse_hit":
+                a, b, c, d = (row[k] for k in 'abcd')
+                if not a <= b <= c <= d <= ns:
+                    raise ValueError("Invalid graphics reuse hit timestamps")
+                reuse_hits.append((thread, a, b, c, d))
+            elif row["event"] == "draw_prep_dispatch":
+                if not 0 <= row['a'] <= row['b'] <= ns:
+                    raise ValueError("Invalid sampled dispatch interval")
+                dispatches.append((thread, row['a'], row['b']))
     if rows != meta["events"] or len(flips) != 1:
         raise ValueError("Event count or EOP registration thread mismatch")
     samples, incomplete = [], []
@@ -232,6 +339,9 @@ def analyze(session):
     samples.sort(key=lambda s: s["begin"])
     if not samples or len({s["thread"] for s in samples}) != 1:
         raise ValueError("Missing samples or multiple direct-draw caller threads")
+    draw_blocks = sorted(command_blocks.get(samples[0]["thread"], []))
+    if meta.get("draw_prep_command_block_version") == 1 and not draw_blocks:
+        raise ValueError("Command block audit recorded no blocks on the direct-draw thread")
     for old, new in zip(samples, samples[1:]):
         if old["end"] > new["begin"] or old["ordinal"] >= new["ordinal"]:
             raise ValueError("Overlapping or nonmonotonic direct draws")
@@ -241,8 +351,41 @@ def analyze(session):
     if stamps != sorted(set(stamps)):
         raise ValueError("Nonmonotonic EOP registration")
     phases = {}
+    if binding_details.keys() != binding_splits.keys() or any(
+            binding_details[key] != split[3] for key, split in binding_splits.items()):
+        raise ValueError("Graphics binding split does not match buffer detail")
+    if graphics_paths.keys() - graphics_totals.keys():
+        raise ValueError("Unmatched graphics obtain paths")
+    for key, (calls, size, elapsed, longest) in large_reads.items():
+        parent = graphics_paths.get(key, {}).get(6)
+        extent = graphics_ranges.get((*key, 6))
+        if (not parent or not extent or not 0 < calls <= parent[0]
+                or not calls * ((32 << 20) + 1) <= size <= extent[2]
+                or not 0 <= longest <= parent[2] or not longest <= elapsed <= parent[1]
+                or elapsed > calls * longest):
+            raise ValueError("Large reads inconsistent with arena path totals")
+    if ranges_enabled:
+        expected = {(*key, path) for key, paths in graphics_paths.items() for path in paths}
+        if graphics_ranges.keys() != expected:
+            raise ValueError("Graphics ranges do not match obtain paths")
+        for key, paths in graphics_paths.items():
+            if len({graphics_ranges[(*key, path)][:2] for path in paths}) != 1:
+                raise ValueError("Inconsistent shader identity within one graphics sample")
+    for key, (_, calls, total) in graphics_totals.items():
+        costs = graphics_paths.get(key, {}).values()
+        if sum(v[0] for v in costs) != calls or sum(v[1] for v in costs) != total:
+            raise ValueError("Graphics obtain paths do not sum to sample totals")
+    path_protocol = meta.get("draw_prep_obtain_path_version")
+    if path_protocol == 1:
+        if shader_ids.keys() - dispatch_totals.keys() or obtain_paths.keys() - shader_ids.keys():
+            raise ValueError("Unmatched dispatch path or shader identity")
+        for key, (_, calls, total) in dispatch_totals.items():
+            costs = obtain_paths.get(key, {}).values()
+            if calls != sum(v[0] for v in costs) or total != sum(v[1] for v in costs):
+                raise ValueError("Dispatch obtain paths do not sum to sample totals")
     for name, lo, hi in (("baseline", -8, -1), ("early", 0, 3), ("peak", 3, 8),
-                          ("late", 8, 12), ("recovery", 12, 25)):
+                          ("late", 8, 12), ("recovery", 12, 25),
+                          ("super_2_4", 2, 4), ("super_4_8", 4, 8), ("super_9_12", 9, 12)):
         left, right = release + lo * 10**9, release + hi * 10**9
         pairs = [(a, b) for a, b in zip(stamps, stamps[1:]) if left <= a < b <= right]
         if not pairs or first_ns > left or last_ns < right or any(e["first_ns"] < right for e in incomplete):
@@ -250,22 +393,160 @@ def analyze(session):
         window_start, window_end = pairs[0][0], pairs[-1][1]
         selected = [s for s in samples if window_start <= s["begin"] <= s["end"] <= window_end]
         phases[name] = aggregate(selected, len(pairs))
+        if split_enabled:
+            by_shader = defaultdict(lambda: [0, 0, 0])
+            for ns, vs, ps, buffers_ns, textures_ns in binding_splits.values():
+                if window_start <= ns < window_end:
+                    entry = by_shader[vs, ps]
+                    entry[0] += 1
+                    entry[1] += buffers_ns
+                    entry[2] += textures_ns
+            phases[name]["binding_split_by_shader"] = [
+                dict(vs=hex(vs), ps=hex(ps), samples=count, buffers_ns=buffers, textures_ns=textures)
+                for (vs, ps), (count, buffers, textures) in
+                sorted(by_shader.items(), key=lambda item: sum(item[1][1:]), reverse=True)]
+        if meta.get("draw_prep_graphics_obtain_version") == 1:
+            totals = Counter()
+            call_counts = Counter()
+            longest_ns = Counter()
+            for key, costs in graphics_paths.items():
+                if window_start <= graphics_totals[key][0] < window_end:
+                    for path, (calls, elapsed, longest) in costs.items():
+                        totals[path] += elapsed
+                        call_counts[path] += calls
+                        longest_ns[path] = max(longest_ns[path], longest)
+            phases[name]["graphics_obtain_ms_per_eop"] = {
+                path: ns * 1024 / len(pairs) / 1e6 for path, ns in totals.items()}
+            phases[name]["graphics_obtain_calls"] = dict(call_counts)
+            if large_reads_enabled:
+                selected_reads = [values for key, values in large_reads.items()
+                                  if window_start <= graphics_totals[key][0] < window_end]
+                elapsed = sum(v[2] for v in selected_reads)
+                phases[name]["large_arena_reads"] = dict(
+                    samples=len(selected_reads), calls=sum(v[0] for v in selected_reads),
+                    range_bytes=sum(v[1] for v in selected_reads), obtain_ns=elapsed,
+                    max_ns=max((v[3] for v in selected_reads), default=0),
+                    share_of_arena_ns=elapsed / totals[6] if totals[6] else None,
+                    estimated_ms_per_eop=elapsed * 1024 / len(pairs) / 1e6)
+            if ranges_enabled:
+                groups = defaultdict(lambda: [0, 0, 0, 0])
+                for (thread, ident, path), (vs, ps, size) in graphics_ranges.items():
+                    key = thread, ident
+                    if window_start <= graphics_totals[key][0] < window_end:
+                        calls, elapsed, _ = graphics_paths[key][path]
+                        entry = groups[vs, ps, path]
+                        entry[0] += 1
+                        entry[1] += calls
+                        entry[2] += size
+                        entry[3] += elapsed
+                phases[name]["graphics_ranges_by_shader"] = [
+                    dict(vs=hex(vs), ps=hex(ps), path=path, samples=samples_on_path,
+                         calls=calls, range_bytes=size, obtain_ns=elapsed)
+                    for (vs, ps, path), (samples_on_path, calls, size, elapsed) in
+                    sorted(groups.items(), key=lambda item: item[1][3], reverse=True)]
+            phases[name]["graphics_obtain_max_ns"] = dict(longest_ns)
+        if meta.get("draw_prep_command_block_version") == 1:
+            covered = draw_time = other_time = boundary_time = draw_count = 0
+            previous_end = window_start
+            for begin, end, draws_ns, count in draw_blocks:
+                left, right = max(begin, window_start), min(end, window_end)
+                if right <= left:
+                    continue
+                if left < previous_end:
+                    raise ValueError("Overlapping graphics command blocks")
+                previous_end = right
+                covered += right - left
+                if left == begin and right == end:
+                    draw_count += count
+                    draw_time += draws_ns
+                    other_time += end - begin - draws_ns
+                else:
+                    boundary_time += right - left
+            phases[name]["command_blocks"] = dict(complete_draws=draw_count,
+                complete_draw_ns=draw_time, complete_other_ns=other_time,
+                boundary_overlap_ns=boundary_time, uncovered_ns=window_end-window_start-covered)
+        if meta.get("draw_prep_vo_wait_version") == 1:
+            overlap_ns = service_min_ns = service_max_ns = count = 0
+            for thread, begin, end, service in vo_waits:
+                if thread != samples[0]["thread"]:
+                    continue
+                overlap = min(end, window_end) - max(begin, window_start)
+                if overlap <= 0:
+                    continue
+                count += 1
+                overlap_ns += overlap
+                outside = end - begin - overlap
+                service_min_ns += max(0, service - outside)
+                service_max_ns += min(overlap, service)
+            phases[name]["vo_wait"] = dict(scopes=count, overlap_ns=overlap_ns,
+                nested_service_min_ns=service_min_ns, nested_service_max_ns=service_max_ns)
+        if path_protocol == 1:
+            costs = defaultdict(lambda: [0, 0, 0])
+            for key, path_rows in obtain_paths.items():
+                ns, count, _ = dispatch_totals[key]
+                if window_start <= ns < window_end:
+                    for path, (calls, total, longest) in path_rows.items():
+                        entry = costs[shader_ids[key], count, path]
+                        entry[0] += calls
+                        entry[1] += total
+                        entry[2] = max(entry[2], longest)
+            phases[name]["dispatch_obtain_paths"] = [
+                dict(shader=hex(shader), calls_per_dispatch=count, path=path, calls=calls,
+                     total_ns=total, max_ns=longest, estimated_ms_per_eop=total * 256 / len(pairs) / 1e6)
+                for (shader, count, path), (calls, total, longest) in
+                sorted(costs.items(), key=lambda item: item[1][1], reverse=True)]
+        if duplicate_samples:
+            summary = {}
+            for kind, label, weight in ((0, 'draw', 1024), (1, 'dispatch', 256)):
+                rows_in_window = [s for s in duplicate_samples
+                                  if s[1] == kind and window_start <= s[0] < window_end]
+                if rows_in_window:
+                    calls, duplicates, total, repeated = map(sum, zip(
+                        *(s[2:] for s in rows_in_window)))
+                    summary[label] = dict(samples=len(rows_in_window), calls=calls,
+                        duplicate_calls=duplicates, commands_without_duplicates=sum(
+                            s[3] == 0 for s in rows_in_window), obtain_ns=total,
+                        duplicate_ns=repeated, time_share=repeated / total if total else None,
+                        estimated_duplicate_ms_per_eop=repeated * weight / len(pairs) / 1e6)
+            phases[name]['buffer_duplicates'] = summary
+        if reuse_hits:
+            hits = [(b-a, c-b, d-c) for thread, a, b, c, d in reuse_hits
+                    if thread == samples[0]['thread'] and window_start <= a <= d <= window_end]
+            phases[name]['reuse_hit_samples'] = len(hits)
+            if hits:
+                parts = dict(zip(('params_and_flat_refresh', 'specialization_inputs_and_hash',
+                                  'vertex_check'), zip(*hits)))
+                phases[name]['reuse_hit_mean_ns'] = {
+                    key: sum(values) / len(values) for key, values in parts.items()}
+                phases[name]['reuse_hit_zero_samples'] = {
+                    key: values.count(0) for key, values in parts.items()}
+                phases[name]['reuse_hit_max_sample_share'] = {
+                    key: max(values) / sum(values) if sum(values) else None
+                    for key, values in parts.items()}
+        if dispatches:
+            spans = [end - start for thread, start, end in dispatches
+                     if thread == samples[0]['thread'] and window_start <= start <= end <= window_end]
+            phases[name]['same_thread_dispatch_samples'] = len(spans)
+            phases[name]['estimated_same_thread_dispatch_cpu_ms_per_eop'] = (
+                sum(spans) * 256 / len(pairs) / 1e6 if spans else None)
         phases[name].update(window_start_ns=window_start, window_end_ns=window_end,
                             eop_mean_interval_ms=(window_end-window_start) / len(pairs) / 1e6)
     return dict(session=str(session), runtime_sha256=launch["runtime_sha256"], events=rows,
+                candidate=request['candidate'], pipeline_reuse=cycle['before'].get('pipeline_flat_reuse'),
                 sample_count=len(samples), direct_draw_thread=samples[0]["thread"],
                 release_ns=release, phases=phases, incomplete_boundary_samples=incomplete,
                 performance_acceptance=False, protocol=protocol,
                 budget_acceptance=False,
-                limitation="Only direct-draw CPU wall time, sampled once per 256-call block. "
+                limitation="Direct-draw CPU wall time is sampled once per 256-call block. "
                            "Per-EOP numbers are weighted estimates, not exact self time or "
                            "a rendered frame critical path. Protocol 1 buffer/texture clocks are "
                            "nested and must not be added to their parent phases. Protocol 2 "
                            "draw_prep_buffer_detail rows are a separate 1/1024 sample (a obtain, "
                            "b image invalidation, c hazard, d BindBuffers) and must not be added "
                            "to the nine phase estimates. "
-                           "Indirect draws, compute dispatches and unsampled outliers remain outside "
-                           "this budget. A draw_prep_dispatch row with nonzero c or d packs four "
+                           "Same-thread direct dispatch estimates use separate one-in-256 samples. "
+                           "Indirect draws and unsampled outliers remain outside this budget. "
+                           "A draw_prep_dispatch row with nonzero c or d packs four "
                            "u32 spans: pipeline, bind, record, retire. They are not draw phases. "
                            "Protocol 1 enables nested clocks and is too intrusive for "
                            "budget acceptance. Protocol 2 times one phase per selected call, plus "

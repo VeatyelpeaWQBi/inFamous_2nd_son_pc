@@ -574,12 +574,13 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             if (auto slice = cache_image.info.SliceOf(image_info, mip); slice >= 0) {
                 // We have a larger image created and a separate one, representing a subres of it
                 // bound as render target. In this case we need to rebind render target.
-                if (cache_image.binding.is_target) {
-                    cache_image.binding.needs_rebind = 1u;
-                    BumpGeneration();
-                    if (merged_image_id) {
-                        GetImage(merged_image_id).binding.is_target = 1u;
-                    }
+            if (cache_image.binding.is_target) {
+                cache_image.binding.needs_rebind = 1u;
+                BumpImageGeneration(cache_image_id);
+                if (merged_image_id) {
+                    GetImage(merged_image_id).binding.is_target = 1u;
+                    BumpImageGeneration(merged_image_id);
+                }
 
                     FreeImage(cache_image_id);
                     return {merged_image_id, -1, -1};
@@ -610,7 +611,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
-        BumpGeneration();
+        BumpImageGeneration(image_id);
     }
 
     FreeImage(image_id);
@@ -632,7 +633,7 @@ ImageId TextureCache::ShrinkImage(const ImageInfo& info, ImageId image_id) {
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
-        BumpGeneration();
+        BumpImageGeneration(image_id);
     }
 
     FreeImage(image_id);
@@ -922,6 +923,15 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
 
     // If there is a stencil attachment, link depth and stencil.
     if (desc.info.stencil_addr != 0) {
+        const ImageId cached_stencil = image.linked_stencil;
+        if (cached_stencil && image.linked_stencil_addr == desc.info.stencil_addr) {
+            Image& cached_image = slot_images[cached_stencil];
+            if (cached_image.info.guest_address == desc.info.stencil_addr &&
+                cached_image.depth_id == image_id && cached_image.depth_uid == image.image_uid) {
+                TouchImage(cached_image);
+                return image.FindView(desc.view_info, false);
+            }
+        }
         ImageId stencil_id{};
         ForEachImageInRegion(
             desc.info.stencil_addr, desc.info.stencil_size, [&](ImageId image_id, Image& image) {
@@ -944,6 +954,8 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
         Image& stencil_image = slot_images[stencil_id];
         TouchImage(stencil_image);
         stencil_image.AssociateDepth(image_id, image.image_uid);
+        image.linked_stencil = stencil_id;
+        image.linked_stencil_addr = desc.info.stencil_addr;
     }
 
     return image.FindView(desc.view_info, false);
@@ -1064,22 +1076,29 @@ void TextureCache::RegisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
-    BumpGeneration();
     image.flags |= ImageFlagBits::Registered;
     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
     image.lru_id = lru_cache.Insert(image_id, gc_tick);
     ForEachPage(image.info.guest_address, image.info.guest_size, [this, image_id](u64 page) {
-        page_table[page].push_back(image_id);
+        auto& image_ids = page_table[page];
+        for (const ImageId other : image_ids) {
+            if (other != image_id) {
+                // A binding memo for an overlapping image may now resolve to this one.
+                BumpImageGeneration(other);
+            }
+        }
+        image_ids.push_back(image_id);
         page_image_counts[page].fetch_add(1, std::memory_order_release);
     });
     image_address_index[image.info.guest_address].push_back(image_id);
+    BumpImageGeneration(image_id);
 }
 
 void TextureCache::UnregisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
-    BumpGeneration();
+    BumpImageGeneration(image_id);
     image.flags &= ~ImageFlagBits::Registered;
     lru_cache.Free(image.lru_id);
     total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);

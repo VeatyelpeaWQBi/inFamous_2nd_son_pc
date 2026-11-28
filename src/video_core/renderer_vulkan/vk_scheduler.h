@@ -620,8 +620,9 @@ public:
     // Bounded diagnostic only: joins a precise demand copy to its GPU clock interval.
     // The copy ID is zero unless the explicit path trace is recording.
     bool ProfileReadbackBegin(u64 copy_id);
-    void ProfileDrawBegin(u64 shader_hash);
+    void ProfileDrawBegin(u64 shader_hash, u32 command_flags, u32 count, u32 instances_or_stride);
     void ProfileDrawEnd();
+    std::optional<u32> SampledDrawOrdinal(u64 shader_hash) const;
     void ProfileCountDraw();
 
     /// gpu_profile: reads the timestamps of the submissions the GPU has finished (command

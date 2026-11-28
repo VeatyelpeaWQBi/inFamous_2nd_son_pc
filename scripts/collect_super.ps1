@@ -12,6 +12,9 @@ param(
     [switch]$CriticalCapture,
     # One critical release with submission GPU timestamps, so read waits can be joined to session bounds.
     [switch]$GpuSessionJoin,
+    [switch]$DrawTimingWindow,
+    [switch]$ParticleDrawWindow,
+    [ValidateSet('early','peak')][string]$DrawTimingPhase='early',
     [switch]$ReadbackBarrierAudit,
     [switch]$PageProtectAudit,
     [switch]$ComputeScopeAudit,
@@ -19,6 +22,7 @@ param(
     [switch]$ComputeProtectAudit,
     [switch]$DrawPrepAudit,
     [switch]$ObserveEnvironment,
+    [switch]$ReleaseScreenshots,
     [ValidateRange(0,30)][int]$EnvironmentProbeSeconds=0,
     [switch]$CpuHotspots,
     [ValidateSet('Off','Train','Use')][string]$RendererPgoTrial='Off',
@@ -39,7 +43,7 @@ param(
     [ValidateRange(1,20)][int]$PeakSeconds=5,
     [ValidateSet('none','prefetch-off','window64','window2048','sampler-off','buffer-sharps','compute-barriers')][string]$Experiment='none',
     [ValidateSet('default','off')][string]$BindPrefetch='default',
-    [ValidateSet('default','on')][string]$PipelineReuse='default',
+    [ValidateSet('default','on','off')][string]$PipelineReuse='default',
     [ValidateSet('default','on')][string]$GdsScope='default',
     [ValidateSet('default','on')][string]$ImageMerge='default'
 )
@@ -57,6 +61,15 @@ if($ObserveEnvironment -and ($FullCapture -or $CpuHotspots)){throw 'External env
 if($CpuHotspotsSamplingMode -ne 'hw' -and -not $CpuHotspots){throw 'Software CPU hotspots is an explicit standalone CPU diagnostic, not a Full fallback.'}
 # Native defaults to one A/B pair, reusing the existing cache without extra releases.
 $simpleNative=-not ($FullCapture -or $CriticalCapture)
+if($ReleaseScreenshots){
+    if(-not $PSBoundParameters.ContainsKey('Rounds')){$Rounds=1}
+    if(-not $PSBoundParameters.ContainsKey('Profile')){$Profile='lightweight'}
+}
+if($ReleaseScreenshots -and (-not $simpleNative -or $Profile -ne 'lightweight' -or
+    $Experiment -ne 'none' -or $Candidate -ne 'none' -or $CpuHotspots -or $ProbeCandidate -or
+    $EnvironmentProbeSeconds -or $Rounds -ne 1)){
+    throw 'Release screenshots require one standalone lightweight release.'
+}
 if($NormalRendering -and ((-not $simpleNative -and -not $DrawPrepAudit) -or $CpuHotspots -or $ProbeCandidate -or
     $Candidate -ne 'feedback-arena-pool' -or $Profile -ne 'lightweight' -or $Experiment -ne 'none')){
     throw 'Normal rendering comparison requires one compact-pool lightweight trial.'
@@ -144,7 +157,7 @@ if($Candidate -ne 'none'){
 }
 if($simpleNative){
     $MinimumWarmup=0;$MaximumWarmup=0
-    if(-not $EnvironmentProbeSeconds -and -not $CpuHotspots -and $RendererPgoTrial -eq 'Off' -and $Candidate -eq 'none' -and
+    if(-not $ReleaseScreenshots -and -not $EnvironmentProbeSeconds -and -not $CpuHotspots -and $RendererPgoTrial -eq 'Off' -and $Candidate -eq 'none' -and
        $GuestMutex -eq 'default' -and -not $PSBoundParameters.ContainsKey('Experiment') -and $Profile -in @('suite','lightweight','counters')){
         $Experiment='compute-barriers'
     }
@@ -154,6 +167,8 @@ if($simpleNative){
 if($FullCapture){if(-not $PSBoundParameters.ContainsKey('Rounds')){$Rounds=1};$MinimumWarmup=0;$MaximumWarmup=0}
 if($ProbeCandidate -and -not $CriticalCapture){throw 'ProbeCandidate requires CriticalCapture.'}
 if($GpuSessionJoin -and -not $CriticalCapture){throw 'GpuSessionJoin requires CriticalCapture.'}
+if($ParticleDrawWindow -and -not $DrawTimingWindow){throw 'ParticleDrawWindow requires DrawTimingWindow.'}
+if($DrawTimingWindow -and (-not $GpuSessionJoin -or $Profile -ne 'lightweight' -or $auditCount -or $DrawPrepAudit -or $ComputeTimingHash -or $Candidate -ne 'none')){throw 'DrawTimingWindow requires standalone lightweight CriticalCapture and GpuSessionJoin.'}
 if($CriticalCapture){
     if($FullCapture -or $Experiment -ne 'none' -or $Profile -notin @('lightweight','counters')){throw 'Critical capture requires native lightweight/counters, no experiment.'}
     $Rounds=1;$MinimumWarmup=0;$MaximumWarmup=0
@@ -259,10 +274,11 @@ function Assert-SuperLive {
         }
     }
 }
-function Send-SuperCommand([string]$Action,[string]$Button='down') {
+function Send-SuperCommand([string]$Action,[string]$Button='down',[int]$DrawDelay=0) {
     Assert-SuperLive
     $parameters=@{Action=$Action;Session=$session}
     if($Action -eq 'button'){$parameters.Button=$Button;$parameters.DurationMs=200}
+    if($DrawDelay){$parameters.DrawProfileDelayMs=$DrawDelay}
     if($Action -eq 'button' -and $FullCapture){$parameters.MinimumFrames=2}
     & (Join-Path $PSScriptRoot 'control.ps1') @parameters | Out-Null
     $command=Read-JsonUtf8 (Join-Path $record.Path 'command.json')
@@ -310,12 +326,19 @@ function Set-SuperProfile([string]$Name) {
         gpu_profile_compute_hash='0';gpu_profile_compute_limit=0;gpu_profile_draw_hash='0';gpu_profile_draw_limit=0}
     if($Name -ne 'lightweight'){$values.perf_log=1}
     if($BindPrefetch -eq 'off'){$values.bind_prefetch=0}
-    if($PipelineReuse -eq 'on'){$values.pipeline_flat_reuse=1}
+    if($PipelineReuse -ne 'default'){$values.pipeline_flat_reuse=[int]($PipelineReuse -eq 'on')}
     if($GdsScope -eq 'on'){$values.gds_counter_scope=1}
     if($ImageMerge -eq 'on'){$values.pending_image_merge=1}
     if($Name -eq 'compute'){$values.gpu_profile=2}
     if($Name -eq 'graphics'){$values.gpu_profile=3;$values.profile_stacks=1}
+    if($DrawTimingWindow){$values.gpu_profile_draw_limit=4096;$values.gpu_profile_dense_draw_start=if($DrawTimingPhase -eq 'early'){0}else{8600};$values.gpu_profile_dense_after_hash=if($DrawTimingPhase -eq 'early'){'96f2b35d'}else{'0'}}
     if($GpuSessionJoin){$values.gpu_profile=1}
+    if($ParticleDrawWindow){
+        $values.gpu_profile_draw_hash='24dad4be'
+        $values.gpu_profile_draw_limit=64
+        $values.gpu_profile_dense_draw_start=0
+        $values.gpu_profile_dense_after_hash='0'
+    }
     if($Name -eq 'full'){$values.gpu_profile=2;$values.profile_stacks=1}
     if($ComputeTimingHash){
         $values.gpu_profile=if($ComputeTimingStartSeconds){1}else{2}
@@ -341,8 +364,11 @@ function Set-SuperProfile([string]$Name) {
                 [uint64]$snapshot.trace_reads_hi -eq ($traceWord+4) -and
                 [uint64]$snapshot.trace_writer_word -eq $secondWord
         }
+        $reuseReady=$PipelineReuse -eq 'default' -or (
+            $null -ne $snapshot.PSObject.Properties['pipeline_flat_reuse'] -and
+            [int]$snapshot.pipeline_flat_reuse -eq $values.pipeline_flat_reuse)
         if($wait.Elapsed.TotalSeconds -gt 15){throw ('Tuning reload timeout: '+$Name)}
-    }while(-not $traceReady -or [int]$snapshot.perf_log -ne $values.perf_log -or [int]$snapshot.gpu_profile -ne $values.gpu_profile)
+    }while(-not $reuseReady -or -not $traceReady -or [int]$snapshot.perf_log -ne $values.perf_log -or [int]$snapshot.gpu_profile -ne $values.gpu_profile)
 }
 function Set-SuperVariant($Variant) {
     if(-not $Variant.tuning.Count){return}
@@ -425,7 +451,15 @@ function Invoke-SuperCycle([string]$Kind,[string]$Collector,[int]$Ordinal,[switc
             throw 'The vertex input candidate did not match its pre-release use receipt.'
         }
         if($before.karma_fill_count -ne $filled.karma_fill_count -or $before.karma_fill_count -le 0){throw 'The super meter changed before D-pad down; release consumption cannot be attributed to this trial.'}
-        $cycle.release=Send-SuperCommand 'button'
+        $drawDelay=0
+        if($DrawTimingWindow){
+            if($null -eq $before.PSObject.Properties['button_draw_profile_window_version'] -or
+                $before.button_draw_profile_window_version -ne 1){
+                throw 'This engine does not support the button-timed draw window. Build the current sources before capture.'
+            }
+            $drawDelay=if($DrawTimingPhase -eq 'peak'){4100}else{1950}
+        }
+        $cycle.release=Send-SuperCommand 'button' -DrawDelay $drawDelay
         $clock=[Diagnostics.Stopwatch]::StartNew();$snapshots=@()
         if($FullCapture -and $Kind -eq 'measurement'){
             $fullControl.releases+=@($cycle.release.sequence);Save-SuperFullController
@@ -550,6 +584,9 @@ try{
         cpu_hotspots=[bool]$CpuHotspots
         cpu_hotspots_sampling_mode=$(if($CpuHotspots){$CpuHotspotsSamplingMode}else{$null})
         compute_timing_hash=$ComputeTimingHash
+        draw_timing_window=[bool]$DrawTimingWindow
+        draw_timing_phase=$DrawTimingPhase
+        particle_draw_window=[bool]$ParticleDrawWindow
         compute_timing_start_seconds=$ComputeTimingStartSeconds
         trace_shader_hash=$TraceShaderHash
         feedback_trace_address=$FeedbackTraceAddress
@@ -559,8 +596,9 @@ try{
         experiment=$Experiment;variant_order=if($Candidate -ne 'none'){'independent single trial'}elseif($Experiment -eq 'none'){'baseline'}else{'AB repeated'}
         candidate=$Candidate;candidate_baseline=[bool]$CandidateBaseline;independent_trial=($Candidate -ne 'none')
         normal_rendering=[bool]$NormalRendering
-        guest_mutex=$GuestMutex
+        guest_mutex=$GuestMutex;pipeline_reuse=$PipelineReuse
         draw_prep_audit=[bool]$DrawPrepAudit
+        release_screenshots=[bool]$ReleaseScreenshots
         observe_environment=[bool]$ObserveEnvironment
         environment_probe_seconds=$EnvironmentProbeSeconds;environment_probe=$null
         started_utc=[DateTime]::UtcNow.ToString('o');updated_utc=$null;finished_utc=$null
@@ -689,6 +727,14 @@ try{
             if($currentVariant.tuning.Count){
                 Set-SuperVariant $currentVariant
                 Write-Host ('对比方案：'+$currentVariant.name)
+            }
+            if($ReleaseScreenshots){
+                $cycle=Invoke-SuperCycle 'evidence' $collector ($accepted+1) -Evidence
+                $batch.comparison_qualified=$false
+                $batch.comparison_warnings+=('Release screenshots enabled for visual review.')
+                $accepted++
+                Save-SuperBatch
+                continue
             }
             $cycle=Invoke-SuperCycle $kind $collector ($accepted+1)
             if($CriticalCapture -and -not $cycle.warm){throw 'Critical trace compiled new work; retained for diagnosis, not warm performance acceptance.'}

@@ -179,6 +179,19 @@ def analyze(session):
                     "mean_wall_minus_cpu_ms": (cpu_wall_ns - cpu_ns) / cpu_samples / 1e6,
                 }
     baseline = windows["-8:-1"]["main_word_read_during_register_gap"].get("mean_ms")
+    slow_flips = []
+    for (prev, prev_tid, _, _), (cur, tid, _, _) in zip(flips, flips[1:]):
+        release_s = (cur[-1] - release_ns) / 1e9
+        gap_ms = (cur[-1] - prev[-1]) / 1e6
+        if prev_tid != tid or prev[0] > cur[0] or not 0 <= release_s < 12 or gap_ms < 42:
+            continue
+        slow_flips.append({
+            "release_s": release_s,
+            "stage_gaps_ms": {name: (right - left) / 1e6 for name, left, right
+                              in zip(flip_events, prev, cur)},
+            "main_feedback_in_register_gap_ms":
+                overlap(main_feedback.get(tid, ()), prev[0], cur[0]) / 1e6,
+        })
     if baseline is not None:
         for phases in windows.values():
             outside = phases["register_gap_outside_main_word_reads"].get("mean_ms")
@@ -186,7 +199,7 @@ def analyze(session):
                 phases["modeled_register_ms_at_baseline_main_read_cost"] = outside + baseline
     return {"session": session.name, "release_ns": release_ns, "joined_flips": len(flips),
             "joined_gnm_waits": joined_wait_count, "windows": windows,
-            "gfx_command_census": census_windows,
+            "gfx_command_census": census_windows, "slow_flips_0_12": slow_flips,
             "limit": "The arithmetic counterfactual holds all other intervals fixed. "
                      "It is not a display FPS prediction or a GPU dependency proof."}
 

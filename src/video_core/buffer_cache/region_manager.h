@@ -135,6 +135,9 @@ public:
             CpuWordsCleared(bounds.start_word, bounds.end_word);
             IterateWords(bounds, [&](u64 index, u64 mask) { written[index] &= ~mask; });
         }
+        if constexpr (gpu_op != StateOp::None) {
+            gpu_version.fetch_add(1, std::memory_order_release);
+        }
         const auto write_op = GetPageOp<Type::CPU>(cpu_op);
         const auto read_op = GetPageOp<Type::GPU>(gpu_op);
         const bool update_watchers = write_op != PageOp::None || read_op != PageOp::None;
@@ -189,6 +192,9 @@ public:
         if constexpr (cpu_op == StateOp::Clear) {
             CpuWordsCleared(bounds.start_word, bounds.end_word);
             IterateWords(bounds, [&](u64 index, u64 mask) { written[index] &= ~mask; });
+        }
+        if constexpr (gpu_op != StateOp::None) {
+            gpu_version.fetch_add(1, std::memory_order_release);
         }
         if (end_page) {
             func(cpu_addr + start_page * BYTES_PER_PAGE, (end_page - start_page) * BYTES_PER_PAGE);
@@ -312,6 +318,10 @@ public:
 
     [[nodiscard]] u64 CpuVersion() const noexcept {
         return cpu_version.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] u64 GpuVersion() const noexcept {
+        return gpu_version.load(std::memory_order_acquire);
     }
 
     /// Returns true if any page of the range is hot (lock free).
@@ -487,12 +497,14 @@ public:
     /// Write merge, called with the region locked.
     void SetGpuOwnedLocked(u64 offset, u64 size) noexcept {
         IterateWords(GetBounds(offset, size), [&](u64 index, u64 mask) { gpu_owned[index] |= mask; });
+        gpu_version.fetch_add(1, std::memory_order_release);
     }
 
     /// Write merge, called with the region locked.
     void ClearGpuOwnedLocked(u64 offset, u64 size) noexcept {
         IterateWords(GetBounds(offset, size),
                      [&](u64 index, u64 mask) { gpu_owned[index] &= ~mask; });
+        gpu_version.fetch_add(1, std::memory_order_release);
     }
 
     /// The command processor wrote the range directly in guest memory, which does not fault on
@@ -859,6 +871,9 @@ private:
     std::atomic<u64> hot_epoch{};
     /// Grows whenever pages of the region become CPU modified (lock free read).
     std::atomic<u64> cpu_version{};
+    /// Bumped after GPU-modified or GPU-owned page bits change. Stream copies sampled with this
+    /// value stay valid while it does not move.
+    std::atomic<u64> gpu_version{1};
     /// Lock free summary of 'cpu': bit i set while word i may have bits set (set before the
     /// word gets any, cleared after it lost its last one). A clear bit means a clean word.
     std::atomic<u64> cpu_any{~u64{0}};

@@ -183,10 +183,15 @@ public:
     /// entries are cached (the copies read memory guest threads just wrote, in their caches).
     void PrefetchStreamSource(VAddr device_addr, u64 size) noexcept;
 
+    enum class ObtainPath : u8 {
+        StreamReuse, CleanArena, StreamCopy, SyncMemo, WriterFootprint, CurrentWriter, ArenaSync, Count,
+    };
+
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(
         VAddr device_addr, u32 size, bool is_written, bool is_texel_buffer = false,
-        u64 writer_shader = 0, std::optional<WrittenRange> written = std::nullopt);
+        u64 writer_shader = 0, std::optional<WrittenRange> written = std::nullopt,
+        ObtainPath* audit_path = nullptr);
 
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
@@ -541,6 +546,8 @@ private:
         u64 offset{};
         u32 size{};
         u32 queue{}; ///< The stream buffer (queue) holding the copy; ticks are per queue.
+        bool gpu_versions_valid{};
+        std::array<u64, 2> gpu_versions{};
     };
     static constexpr size_t NumStreamCopies = 4096;
     std::array<StreamCopy, NumStreamCopies> stream_copies{};

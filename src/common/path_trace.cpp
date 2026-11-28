@@ -32,6 +32,7 @@ struct Entry {
 struct Slot {
     SpscRing<Entry, Capacity> ring;
     std::atomic<u64> dropped{0};
+    std::atomic<u32> host_tid{};
 };
 struct Anchor {
     u64 ns_before{}, qpc{}, ns_after{}, frequency{};
@@ -73,9 +74,33 @@ constexpr std::array Names{
     "draw_prep_buffer_detail", "draw_prep_identity", "draw_prep_limit",
     "draw_prep_phase",
     "read_prefetch_job", "read_prefetch_batch",
-    "draw_prep_dispatch",
+    "draw_prep_dispatch", "draw_prep_reuse_hit", "draw_prep_buffer_duplicates",
+    "draw_prep_dispatch_shader",
+    "draw_prep_obtain_path",
+    "draw_prep_vo_wait",
+    "draw_prep_gfx_yield",
+    "draw_prep_command_block",
+    "draw_prep_graphics_obtain_path",
+    "draw_prep_binding_split",
+    "draw_prep_graphics_ranges",
+    "draw_prep_large_arena_reads",
+    "draw_prep_lookup",
+    "gpu_draw_bounds", "gpu_draw_identity",
+    "gpu_dispatch_position",
+    "gpu_draw_command",
+    "gpu_indirect_arguments",
+    "gpu_fragment_invocations",
+    "gpu_particle_state",
+    "flip_equeue_wait",
+    "flip_irq_callback",
+    "flip_command_timing",
+    "cp_gfx_slice_account",
+    "cp_gfx_draw_phases",
+    "cp_gfx_draw_phases_hi",
+    "cp_gfx_draw_phase_counts",
+    "cp_gfx_bind_split",
 };
-static_assert(Names.size() == static_cast<u32>(Kind::DrawPrepDispatch) + 1);
+static_assert(Names.size() == static_cast<u32>(Kind::CpGfxBindSplit) + 1);
 struct State {
     std::array<Slot, MaxThreads> slots;
     std::atomic<u32> next_slot{0};
@@ -130,6 +155,15 @@ struct State {
         anchor(first);
         meta << ",\"end\":";
         anchor(end);
+#ifdef _WIN32
+        meta << ",\"host_pid\":" << GetCurrentProcessId() << ",\"host_thread_ids\":[";
+        const auto count = std::min(next_slot.load(), MaxThreads);
+        for (u32 i = 0; i < count; ++i) {
+            if (i) meta << ',';
+            meta << slots[i].host_tid.load(std::memory_order_relaxed);
+        }
+        meta << ']';
+#endif
         meta << ",\"complete\":" << (finished && !io_failed && !dropped && !cutoff_publishers ? "true" : "false")
              << ",\"io_failed\":" << (io_failed ? "true" : "false")
              << ",\"events\":" << events << ",\"dropped\":" << dropped
@@ -140,6 +174,13 @@ struct State {
              << ",\"queue_bytes\":" << sizeof(slots)
              << ",\"draw_prep_audit\":" << (draw_prep_audit ? "true" : "false")
              << ",\"draw_prep_protocol\":2"
+             << ",\"draw_prep_obtain_path_version\":1"
+             << ",\"draw_prep_vo_wait_version\":1"
+             << ",\"draw_prep_command_block_version\":1"
+             << ",\"draw_prep_graphics_obtain_version\":1"
+             << ",\"draw_prep_binding_split_version\":1"
+             << ",\"draw_prep_graphics_ranges_version\":1"
+             << ",\"draw_prep_large_arena_reads_version\":1"
              << ",\"draw_prep_sample_period\":" << DrawPrepSamplePeriod
              << ",\"draw_prep_sample_cap\":" << DrawPrepSampleCap
              << ",\"draw_prep_cap_hit\":" << (draw_prep_cap_hit.load() ? "true" : "false")
@@ -297,6 +338,12 @@ bool IsFlipCaller(u32 tid) noexcept {
     return tid && tid == flip_caller_tid.load(std::memory_order_relaxed) &&
            active.load(std::memory_order_acquire);
 }
+u64 FlipCallerWaitStart() noexcept {
+#ifdef _WIN32
+    if (IsActive() && IsFlipCaller(GetCurrentThreadId())) return Perf::NowNs();
+#endif
+    return 0;
+}
 bool IsSampledParticleLabel(u64 address) noexcept {
     return address && address == sampled_particle_label.load(std::memory_order_relaxed);
 }
@@ -406,7 +453,16 @@ void Emit(Kind kind, u64 id, u64 a, u64 b, u64 c, u64 d) noexcept {
         kind != Kind::DrawPrepResources && kind != Kind::DrawPrepBufferDetail &&
         kind != Kind::DrawPrepIdentity && kind != Kind::DrawPrepLimit &&
         kind != Kind::DrawPrepPhase &&
-        kind != Kind::DrawPrepDispatch &&
+        kind != Kind::DrawPrepDispatch && kind != Kind::DrawPrepReuseHit &&
+        kind != Kind::DrawPrepBufferDuplicates && kind != Kind::DrawPrepDispatchShader &&
+        kind != Kind::DrawPrepObtainPath && kind != Kind::DrawPrepVoWait &&
+        kind != Kind::DrawPrepGfxYield &&
+        kind != Kind::DrawPrepCommandBlock &&
+        kind != Kind::DrawPrepGraphicsObtainPath &&
+        kind != Kind::DrawPrepBindingSplit &&
+        kind != Kind::DrawPrepGraphicsRanges &&
+        kind != Kind::DrawPrepLargeArenaReads &&
+        kind != Kind::DrawPrepLookup &&
         kind != Kind::FrameSample && kind != Kind::FlipEopRegister &&
         kind != Kind::SubmitQueued && kind != Kind::SubmitDriverBegin &&
         kind != Kind::SubmitDriverEnd) {
@@ -466,6 +522,10 @@ void Emit(Kind kind, u64 id, u64 a, u64 b, u64 c, u64 d) noexcept {
     producer.busy = true; // Guard registration too against a recursive fault.
     if (!producer.registered) {
         producer.slot = state->next_slot.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+        if (producer.slot < MaxThreads)
+            state->slots[producer.slot].host_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+#endif
         producer.registered = true;
     }
     if (producer.slot >= MaxThreads) {
